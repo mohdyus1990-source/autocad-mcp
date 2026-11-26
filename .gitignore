@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.bak-*
+autocad_mcp_log.txt
+autocad_mcp_status.txt
+autocad_mcp_allow.txt
+MCP_PAUSED
+MCP_PRIVATE
+acaddoc.lsp

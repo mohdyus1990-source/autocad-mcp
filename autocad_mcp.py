@@ -1,0 +1,1011 @@
+# autocad_mcp.py - AutoCAD-MCP v1.0 (26 Nov 2026)
+# Created by Mohd Yusuf. MIT License.
+#
+# WHAT THIS IS: a human-approval gate, NOT a sandbox.
+# This program runs with your Windows permissions and reaches AutoCAD through
+# COM (ActiveX). The only thing that limits what Claude can do is the code in
+# this file. So:
+#   - every command does one named job (no "run any command" / "run any LISP"),
+#   - Claude must first connect to ONE drawing; every call checks it is still
+#     that drawing (path + the drawing's FINGERGUID) and refuses otherwise,
+#   - nothing changes a drawing except apply_plan, which needs your Yes in a
+#     box on your screen and saves a backup copy of the drawing first,
+#   - every call is written to autocad_mcp_log.txt beside this file.
+#   - Claude can connect only to a drawing YOU allowed from the MCP tab
+#     in AutoCAD (MCPALLOW, valid 10 minutes), and the MCP tab's Pause button
+#     (MCPPAUSE) blocks every command except status. Claude has no command to
+#     allow a drawing or to un-pause.
+#   - Drafting jobs: Claude studies the markup + drawing, writes a strategy and
+#     assumptions, dry-runs a list of fixed step types (draw, insert block, text, dim,
+#     move, copy, rotate, scale, erase, change layer/text), then preview_and_approve
+#     DRAWS the preview in AutoCAD and asks Keep / Undo. No = everything reverted.
+#     Also: 30-minute idle shut-off, disconnect when another drawing becomes active,
+#     privacy mode (MCPPRIVATE) that blocks screenshots and hides text content.
+#
+# Tested setup: Python 3.12/3.13, mcp==1.30.0, pywin32, pillow, AutoCAD 2021 (v24).
+# Install add-ons:  uv pip install "mcp==1.30.0" pywin32 pillow
+# (mcp version 2 renamed FastMCP, so this file needs the 1.30.0 pin.)
+
+import ctypes, datetime, functools, json, math, ntpath, os, shutil, tempfile, time, uuid
+import pythoncom, win32com.client, win32gui, win32ui
+from win32com.client import VARIANT
+from mcp.server.fastmcp import FastMCP, Image
+from PIL import Image as PILImage
+
+INSTRUCTIONS = """AutoCAD-MCP. Work in this order for ANY drafting job (markup or direct command):
+1. Study the markup (if given): list every requested change.
+2. Study the drawing: drawing_info, then query_window / dump_entities around the area,
+   capture_png to see it. Use real geometry from the drawing, never guess coordinates.
+3. Strategy + assumptions: say what you will draw/change, where, on which layer, which
+   blocks, sizes. If a dimension or intent is unclear, ASK the user instead of guessing.
+4. dry_run_steps(strategy, assumptions, steps) - validates, changes nothing.
+5. preview_and_approve(plan_id) - draws the preview; the user clicks Keep or Undo.
+6. verify_job(plan_id), plus check_layout / capture_png, then report: done, what changed,
+   anything left open. Only say the job is finished after verify_job passes.
+A direct command (e.g. 'draw a rectangle 10x5 at 0,0') uses the same steps 4-6."""
+
+mcp = FastMCP("autocad-mcp", instructions=INSTRUCTIONS)
+
+# ---------------- settings ----------------
+MAX_ENTITIES = 500          # a dry run refuses to plan more than this
+PLAN_TTL_SECONDS = 300      # a plan expires 5 minutes after its dry run
+SESSION_HOURS = 8           # the drawing connection ends after 8 hours
+PREVIEW_LINES = 8           # before -> after lines shown in the approval box
+ALLOW_MINUTES = 10          # an MCPALLOW click is valid this long
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(HERE, "autocad_mcp_log.txt")
+ALLOW_FILE = os.path.join(HERE, "autocad_mcp_allow.txt")    # written by MCPALLOW in AutoCAD
+PAUSE_FILE = os.path.join(HERE, "MCP_PAUSED")               # created / removed by MCPPAUSE
+STATUS_FILE = os.path.join(HERE, "autocad_mcp_status.txt")  # read by MCPSTATUS in AutoCAD
+PRIVATE_FILE = os.path.join(HERE, "MCP_PRIVATE")             # created / removed by MCPPRIVATE
+ALWAYS_ALLOWED = {"status", "disconnect_drawing"}           # these still work while paused
+IDLE_MINUTES = 30           # no call for this long = connection shuts off
+DISCONNECT_ON_SWITCH = True # another drawing becomes active = connection shuts off
+MAX_STEPS = 200             # steps in one drafting plan
+
+MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, IDYES = 0x4, 0x30, 0x100, 6
+MB_TOPMOST, MB_SYSTEMMODAL, MB_SETFOREGROUND = 0x40000, 0x1000, 0x10000
+
+PLANS = {}
+SESSION = {}   # filled by connect_drawing: path, guid, hwnd, started
+USED_ALLOWS = set()   # Allow clicks already used: (file time, path, guid)
+DONE_JOBS = {}        # plan id -> handles kept after Keep, for verify_job
+
+TYPE_NAMES = {
+    "TEXT": "AcDbText", "MTEXT": "AcDbMText", "INSERT": "AcDbBlockReference",
+    "LINE": "AcDbLine", "LWPOLYLINE": "AcDbPolyline", "POLYLINE": "AcDb2dPolyline",
+    "CIRCLE": "AcDbCircle", "ARC": "AcDbArc", "MLEADER": "AcDbMLeader",
+    "LEADER": "AcDbLeader", "HATCH": "AcDbHatch", "TABLE": "AcDbTable",
+}
+
+
+# ---------------- logging: every tool call ----------------
+def log(line):
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{stamp}  {line}\n")
+
+
+def paused():
+    return os.path.exists(PAUSE_FILE)
+
+
+def private():
+    return os.path.exists(PRIVATE_FILE)
+
+
+REFUSAL_WORDS = ("Not connected", "Nothing planned", "Nothing changed", "Aborted", "No plan created", "refused")
+
+
+def write_status(last):
+    """Plain-text status for the MCPSTATUS button in AutoCAD."""
+    lines = [f"Updated: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}",
+             f"Paused: {'YES - only status works' if paused() else 'no'}",
+             f"Privacy mode: {'ON - no screenshots, text hidden' if private() else 'off'}",
+             f"Connected drawing: {SESSION.get('path') or 'none'}"]
+    if SESSION:
+        left = SESSION_HOURS * 3600 - (time.time() - SESSION["started"])
+        lines.append(f"Connection time left: {max(0, int(left // 60))} min")
+    lines += [f"Open plans: {len(PLANS)}", f"Last call: {last}"]
+    try:
+        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def logged(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        log(f"CALL {fn.__name__} {json.dumps(kwargs, default=str)[:300]}")
+        result = "error"
+        try:
+            if paused() and fn.__name__ not in ALWAYS_ALLOWED:
+                raise RuntimeError("AutoCAD-MCP is PAUSED from the MCP tab in AutoCAD. "
+                                   "Only the user can resume it (MCPPAUSE again). Nothing done.")
+            out = fn(*args, **kwargs)
+            word = "REFUSED" if isinstance(out, str) and any(w in out for w in REFUSAL_WORDS) else "OK"
+            log(f"  {word} {fn.__name__}: {str(out)[:200]}")
+            result = word.lower()
+            return out
+        except Exception as err:
+            log(f"  ERROR {fn.__name__}: {err}")
+            raise
+        finally:
+            write_status(f"{fn.__name__} ({result})")
+    return wrapper
+
+
+# ---------------- AutoCAD + the drawing lock ----------------
+def app():
+    pythoncom.CoInitialize()
+    # 25 = AutoCAD 2025-2026, 24 = AutoCAD 2021-2024
+    for progid in ("AutoCAD.Application.25", "AutoCAD.Application.24", "AutoCAD.Application"):
+        try:
+            return win32com.client.GetActiveObject(progid)
+        except pythoncom.com_error:
+            pass
+    raise RuntimeError("AutoCAD not found. Open AutoCAD with a drawing first.")
+
+
+def fingerprint(d):
+    try:
+        return str(d.GetVariable("FINGERGUID"))
+    except Exception:
+        return ""
+
+
+def doc():
+    """The connected drawing. Refuses if not connected, expired, or another drawing is active."""
+    if not SESSION:
+        raise RuntimeError("Not connected. Run connect_drawing first, with the drawing you mean active.")
+    now = time.time()
+    if now - SESSION["started"] > SESSION_HOURS * 3600:
+        shut_off(f"Connection expired after {SESSION_HOURS} hours.")
+    if now - SESSION.get("last", now) > IDLE_MINUTES * 60:
+        shut_off(f"Connection shut off after {IDLE_MINUTES} minutes with no calls.")
+    a = app()
+    if int(a.HWND) != SESSION["hwnd"]:
+        shut_off("A different AutoCAD window is running than the one connected.")
+    d = a.ActiveDocument
+    if d.FullName != SESSION["path"] or fingerprint(d) != SESSION["guid"]:
+        if DISCONNECT_ON_SWITCH:
+            shut_off(f"Active drawing is {d.Name}, not the connected {ntpath.basename(SESSION['path'])}.")
+        raise RuntimeError(f"Active drawing is {d.Name}, not the connected {ntpath.basename(SESSION['path'])}. "
+                           "Switch back. Nothing done.")
+    SESSION["last"] = now
+    return d
+
+
+def shut_off(reason):
+    SESSION.clear(); PLANS.clear()
+    log(f"  SHUT OFF: {reason}")
+    raise RuntimeError(f"{reason} AutoCAD-MCP disconnected. The user must click Allow again. Nothing done.")
+
+
+def read_allow():
+    """The drawing the user allowed with MCPALLOW, if the click is recent enough."""
+    if not os.path.exists(ALLOW_FILE):
+        return None, "No drawing allowed. In AutoCAD click MCP tab > Allow (MCPALLOW) on the drawing, then retry."
+    age = time.time() - os.path.getmtime(ALLOW_FILE)
+    if age > ALLOW_MINUTES * 60:
+        return None, f"The Allow click is {int(age // 60)} min old (limit {ALLOW_MINUTES}). Click Allow again in AutoCAD."
+    vals = {}
+    with open(ALLOW_FILE, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.rstrip("\r\n").split("=", 1)
+                vals[k.strip().lower()] = v.strip()
+    return vals, ""
+
+
+def same_path(a, b):
+    return ntpath.normcase(ntpath.normpath(a or "")) == ntpath.normcase(ntpath.normpath(b or ""))
+
+
+@mcp.tool()
+@logged
+def connect_drawing(expect_name: str = "") -> str:
+    """Connect to the drawing that is active in AutoCAD right now. Works only if the user clicked
+    Allow (MCPALLOW) on the MCP tab for this same drawing in the last 10 minutes. Every other
+    command works only on this drawing and stops if a different one becomes active.
+    expect_name: optional file name to confirm (e.g. 'MF602.dwg')."""
+    a = app()
+    d = a.ActiveDocument
+    if not d.FullName:
+        return "The active drawing has never been saved. Save it first, so it has a path. Not connected."
+    if expect_name and os.path.basename(d.FullName).lower() != expect_name.lower():
+        return f"Active drawing is {d.Name}, not {expect_name}. Not connected."
+    allow, why = read_allow()
+    if allow is None:
+        return why + " Not connected."
+    if not same_path(allow.get("path"), d.FullName) or allow.get("guid", "") != fingerprint(d):
+        return (f"You allowed {ntpath.basename(allow.get('path', '?'))}, but the active drawing is {d.Name}. "
+                "Click Allow on the drawing you mean. Not connected.")
+    stamp = (os.path.getmtime(ALLOW_FILE), allow.get("path"), allow.get("guid"))
+    if stamp in USED_ALLOWS:
+        return "That Allow click was already used for a connection. Click Allow again in AutoCAD. Not connected."
+    USED_ALLOWS.add(stamp)   # one Allow click = one connection, even if the file can't be deleted
+    try:
+        os.remove(ALLOW_FILE)
+    except OSError:
+        pass                 # Windows (indexer / antivirus) may hold the file; the stamp above still blocks reuse
+    SESSION.clear()
+    SESSION.update(path=d.FullName, guid=fingerprint(d), hwnd=int(a.HWND), started=time.time(), last=time.time())
+    PLANS.clear()
+    return (f"Connected to {d.FullName}. Shuts off after {IDLE_MINUTES} min idle, {SESSION_HOURS} hours, "
+            "another drawing becoming active, or disconnect_drawing.")
+
+
+@mcp.tool()
+@logged
+def disconnect_drawing() -> str:
+    """End the drawing connection and drop any unapplied plans."""
+    SESSION.clear(); PLANS.clear()
+    return "Disconnected. No drawing is connected."
+
+
+@mcp.tool()
+@logged
+def status() -> str:
+    """READ-ONLY. AutoCAD version, active drawing, connected drawing, open plans, log file."""
+    out = {"connected_drawing": SESSION.get("path"), "open_plans": len(PLANS), "log_file": LOG_FILE,
+           "app": "AutoCAD-MCP v1.0 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
+           "gate": "dry run -> Yes/No box -> backup -> apply", "session_hours": SESSION_HOURS}
+    try:
+        a = app()
+        out.update(autocad_version=a.Version, active_drawing=a.ActiveDocument.FullName or a.ActiveDocument.Name,
+                   active_matches_connected=bool(SESSION) and a.ActiveDocument.FullName == SESSION.get("path"))
+    except Exception as err:
+        out["autocad"] = str(err)
+    if SESSION:
+        left = SESSION_HOURS * 3600 - (time.time() - SESSION["started"])
+        out["session_minutes_left"] = max(0, int(left // 60))
+    return json.dumps(out)
+
+
+# ---------------- shared helpers ----------------
+def locked_layers(d):
+    return {l.Name for l in d.Layers if l.Lock}
+
+
+def _bbox(e):
+    try:
+        lo, hi = e.GetBoundingBox()
+        return [round(lo[0], 4), round(lo[1], 4), round(hi[0], 4), round(hi[1], 4)]
+    except Exception:
+        return None
+
+
+def _hits(b, win, inside):
+    x1, y1, x2, y2 = win
+    if inside:
+        return b[0] >= x1 and b[1] >= y1 and b[2] <= x2 and b[3] <= y2
+    return not (b[2] < x1 or b[0] > x2 or b[3] < y1 or b[1] > y2)
+
+
+def _find(d, x1, y1, x2, y2, types, layer, inside, limit):
+    """Search EVERY entity in model space (not just what is on screen), then filter by box."""
+    win = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    want = {TYPE_NAMES.get(t.strip().upper(), t.strip()) for t in types.split(",")} if types else None
+    found = []
+    for e in d.ModelSpace:
+        name = e.ObjectName
+        if want and name not in want and not (name.endswith("Dimension") and "DIMENSION" in types.upper()):
+            continue
+        if layer and e.Layer.lower() != layer.lower():
+            continue
+        b = _bbox(e)
+        if b and _hits(b, win, inside):
+            found.append((e, b))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def _info(e, b):
+    n = e.ObjectName
+    r = {"handle": e.Handle, "type": n, "layer": e.Layer, "bbox": b}
+    try:
+        if n in ("AcDbText", "AcDbMText"):
+            r["text"] = e.TextString
+            r["height"] = round(e.Height, 4)
+            r["rotation_deg"] = round(math.degrees(e.Rotation), 2)
+        elif n == "AcDbMLeader":
+            r["text"] = e.TextString
+            r["height"] = round(e.TextHeight, 4)
+        elif n == "AcDbBlockReference":
+            r["block"] = e.EffectiveName
+            r["rotation_deg"] = round(math.degrees(e.Rotation), 2)
+            if e.HasAttributes:
+                r["attributes"] = [{"tag": a.TagString, "text": a.TextString, "height": round(a.Height, 4)}
+                                   for a in e.GetAttributes()]
+    except Exception as err:
+        r["error"] = str(err)[:80]
+    if private():
+        if "text" in r:
+            r["text"] = "[hidden: privacy mode]"
+        for a in r.get("attributes", []):
+            a["text"] = "[hidden: privacy mode]"
+    return r
+
+
+# ---------------- READ TOOLS (change nothing) ----------------
+@mcp.tool()
+@logged
+def list_layers() -> str:
+    """READ-ONLY. Layer names in the connected drawing, one per line."""
+    return "\n".join(l.Name for l in doc().Layers)
+
+
+@mcp.tool()
+@logged
+def count_blocks(name: str) -> int:
+    """READ-ONLY. Count block references with this name in model space."""
+    return sum(1 for e in doc().ModelSpace
+               if e.ObjectName == "AcDbBlockReference" and e.EffectiveName == name)
+
+
+@mcp.tool()
+@logged
+def query_window(x1: float, y1: float, x2: float, y2: float, types: str = "", layer: str = "",
+                 inside: bool = False, limit: int = 500) -> str:
+    """READ-ONLY. Entities whose bounding box touches (inside=True: sits fully inside) the window,
+    searching the whole drawing regardless of the current view. types: comma list such as
+    "TEXT,MTEXT,INSERT,MLEADER,DIMENSION". Returns counts by type and handles."""
+    d = doc()
+    found = _find(d, x1, y1, x2, y2, types, layer, inside, limit)
+    by_type = {}
+    for e, _ in found:
+        by_type[e.ObjectName] = by_type.get(e.ObjectName, 0) + 1
+    return json.dumps({"drawing": d.Name, "count": len(found), "limit_hit": len(found) >= limit,
+                       "by_type": by_type, "handles": [e.Handle for e, _ in found[:200]]})
+
+
+@mcp.tool()
+@logged
+def dump_entities(x1: float, y1: float, x2: float, y2: float, types: str = "", layer: str = "",
+                  limit: int = 300) -> str:
+    """READ-ONLY. JSON for entities in the window: handle, type, layer, bbox, text, text height,
+    rotation, block name and attributes (tag, text, height)."""
+    d = doc()
+    found = _find(d, x1, y1, x2, y2, types, layer, False, limit)
+    return json.dumps({"drawing": d.Name, "count": len(found), "limit_hit": len(found) >= limit,
+                       "entities": [_info(e, b) for e, b in found]})
+
+
+@mcp.tool()
+@logged
+def check_layout(x1: float, y1: float, x2: float, y2: float, text_height: float = 0.125,
+                 tol: float = 0.002) -> str:
+    """READ-ONLY QC in the window: text (TEXT, MTEXT, MLEADER, attributes) whose height is not
+    text_height +/- tol (drawing units as stored: in model space usually 0.125 x drawing scale),
+    upside-down TEXT/MTEXT (rotation 90-270 deg), and text whose boxes overlap."""
+    d = doc()
+    items = [_info(e, b) for e, b in _find(d, x1, y1, x2, y2, "TEXT,MTEXT,MLEADER,INSERT", "", False, 2000)]
+    wrong_h, upside, boxes = [], [], []
+    for i in items:
+        if "height" in i:
+            boxes.append(i)
+            if abs(i["height"] - text_height) > tol:
+                wrong_h.append({"handle": i["handle"], "text": i.get("text", "")[:40], "height": i["height"]})
+            rot = i.get("rotation_deg", 0) % 360
+            if i["type"] in ("AcDbText", "AcDbMText") and 90 < rot < 270:
+                upside.append({"handle": i["handle"], "text": i.get("text", "")[:40], "rotation_deg": rot})
+        for a in i.get("attributes", []):
+            if abs(a["height"] - text_height) > tol:
+                wrong_h.append({"handle": i["handle"], "attribute": a["tag"], "height": a["height"]})
+    overlaps = []
+    for k in range(len(boxes)):
+        for j in range(k + 1, len(boxes)):
+            a, b = boxes[k]["bbox"], boxes[j]["bbox"]
+            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                overlaps.append([boxes[k]["handle"], boxes[j]["handle"]])
+    return json.dumps({"drawing": d.Name, "checked": len(items),
+                       "counts": {"wrong_height": len(wrong_h), "upside_down": len(upside), "overlapping_text": len(overlaps)},
+                       "wrong_height": wrong_h[:50], "upside_down": upside[:50], "overlapping_text": overlaps[:50]})
+
+
+@mcp.tool()
+@logged
+def capture_png(x1: float = 0, y1: float = 0, x2: float = 0, y2: float = 0):
+    """Picture of the AutoCAD window only (not the desktop). If a window is given, zooms to it
+    first. Changes only the view, never drawing data. Refused in privacy mode."""
+    if private():
+        return "Privacy mode is ON (MCP tab). Screenshots are refused. Use dump_entities / query_window."
+    d = doc()
+    a = d.Application
+    if (x1, y1, x2, y2) != (0, 0, 0, 0):
+        p1 = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, (float(x1), float(y1), 0.0))
+        p2 = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, (float(x2), float(y2), 0.0))
+        a.ZoomWindow(p1, p2)
+    hwnd = int(a.HWND)
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    w, h = right - left, bottom - top
+    hdc = win32gui.GetWindowDC(hwnd)
+    src = win32ui.CreateDCFromHandle(hdc)
+    mem = src.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    bmp.CreateCompatibleBitmap(src, w, h)
+    mem.SelectObject(bmp)
+    ctypes.windll.user32.PrintWindow(hwnd, mem.GetSafeHdc(), 2)
+    info = bmp.GetInfo()
+    img = PILImage.frombuffer("RGB", (info["bmWidth"], info["bmHeight"]), bmp.GetBitmapBits(True), "raw", "BGRX", 0, 1)
+    win32gui.DeleteObject(bmp.GetHandle()); mem.DeleteDC(); src.DeleteDC(); win32gui.ReleaseDC(hwnd, hdc)
+    img.thumbnail((1600, 1600))
+    path = os.path.join(tempfile.gettempdir(), "autocad_capture.png")
+    img.save(path)
+    return Image(path=path)
+
+
+# ---------------- DRY RUNS (plan + highlight, change nothing) ----------------
+def make_plan(d, summary, ents, check, preview, apply_one, skipped=0):
+    """check(e): value that must be unchanged at apply time. preview(e): one 'before -> after'
+    line for the box. apply_one(e): the change for one entity, run only after Yes."""
+    if not ents:
+        return "Nothing found. No plan created." + (f" ({skipped} skipped on locked layers.)" if skipped else "")
+    if len(ents) > MAX_ENTITIES:
+        return f"{len(ents)} entities found, more than the limit of {MAX_ENTITIES}. Narrow the request. No plan created."
+    for e in ents:
+        e.Highlight(True)
+    pid = uuid.uuid4().hex[:8]
+    PLANS[pid] = {"dwg": d.FullName, "created": time.time(), "summary": summary,
+                  "items": [(e.Handle, check(e), preview(e)) for e in ents],
+                  "check": check, "apply_one": apply_one}
+    note = f" {skipped} skipped on locked layers." if skipped else ""
+    return f"Plan {pid}: {summary}. {len(ents)} entities highlighted. NOT applied.{note} Expires in {PLAN_TTL_SECONDS // 60} minutes."
+
+
+@mcp.tool()
+@logged
+def dry_run_layer_move(old: str, new: str) -> str:
+    """DRY RUN. Plans moving entities from layer `old` to layer `new`. Changes nothing."""
+    d = doc()
+    names = [l.Name for l in d.Layers]
+    if old not in names: return f"Layer '{old}' does not exist. Nothing planned."
+    if new not in names: return f"Layer '{new}' does not exist. Nothing planned."
+    locked = locked_layers(d)
+    if new in locked or old in locked: return "One of the layers is locked. Nothing planned."
+    ents = [e for e in d.ModelSpace if e.Layer == old]
+
+    def apply_one(e): e.Layer = new
+    return make_plan(d, f"Move entities {old} -> {new}", ents,
+                     check=lambda e: e.Layer,
+                     preview=lambda e: f"{e.ObjectName} {e.Handle}: {old} -> {new}",
+                     apply_one=apply_one)
+
+
+@mcp.tool()
+@logged
+def dry_run_replace_text(find: str, replace: str) -> str:
+    """DRY RUN. Plans replacing text in TEXT/MTEXT in model space (skips locked layers).
+    Changes nothing."""
+    if not find: return "Nothing to find. Nothing planned."
+    d = doc()
+    locked = locked_layers(d)
+    found = [e for e in d.ModelSpace
+             if e.ObjectName in ("AcDbText", "AcDbMText") and find in e.TextString]
+    ents = [e for e in found if e.Layer not in locked]
+
+    def apply_one(e): e.TextString = e.TextString.replace(find, replace)
+    return make_plan(d, f"Replace text '{find}' -> '{replace}'", ents,
+                     check=lambda e: e.TextString,
+                     preview=lambda e: f"{e.TextString[:40]} -> {e.TextString.replace(find, replace)[:40]}",
+                     apply_one=apply_one, skipped=len(found) - len(ents))
+
+
+def backup(d):
+    """Copy the saved DWG to a _mcp_backups folder beside it."""
+    src = d.FullName
+    folder = os.path.join(os.path.dirname(src), "_mcp_backups")
+    os.makedirs(folder, exist_ok=True)
+    name, ext = os.path.splitext(os.path.basename(src))
+    dst = os.path.join(folder, f"{name}_{datetime.datetime.now():%Y%m%d_%H%M%S}{ext}")
+    shutil.copy2(src, dst)
+    return dst
+
+
+# ---------------- THE ONLY WRITE PATH ----------------
+@mcp.tool()
+@logged
+def apply_plan(plan_id: str) -> str:
+    """Applies a dry-run plan ONLY if the user clicks Yes in the approval box on screen.
+    Re-checks every entity first and saves a backup copy of the drawing before changing it."""
+    p = PLANS.pop(plan_id, None)
+    if not p: return "Unknown plan. Run a dry run first."
+    if time.time() - p["created"] > PLAN_TTL_SECONDS:
+        return "Plan expired. Run the dry run again."
+    d = doc()
+    if d.FullName != p["dwg"]: return "Active drawing changed since the dry run. Aborted."
+
+    ents = []
+    for handle, before, _ in p["items"]:
+        try:
+            e = d.HandleToObject(handle)
+        except pythoncom.com_error:
+            return f"Entity {handle} no longer exists. Run the dry run again. Aborted."
+        if p["check"](e) != before:
+            return f"Entity {handle} changed since the dry run. Run the dry run again. Aborted."
+        ents.append(e)
+
+    lines = [prev for _, _, prev in p["items"][:PREVIEW_LINES]]
+    more = len(p["items"]) - len(lines)
+    unsaved = "" if d.Saved else "\nWARNING: unsaved edits are NOT in the backup. Save first if you need them.\n"
+    msg = (f"{os.path.basename(d.FullName)}\n{p['summary']}\n{len(ents)} entities\n\n" + "\n".join(lines)
+           + (f"\n... and {more} more" if more > 0 else "")
+           + f"\n\nA backup copy of the saved drawing is made before applying.{unsaved}\nPlan {plan_id}")
+    ans = ctypes.windll.user32.MessageBoxW(0, msg, "AutoCAD-MCP - approve change",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SYSTEMMODAL | MB_SETFOREGROUND)
+    for e in ents:
+        e.Highlight(False)
+    if ans != IDYES:
+        log(f"  REJECTED by user: plan {plan_id}")
+        return "Rejected in AutoCAD. Nothing changed."
+    if paused():
+        log(f"  BLOCKED by pause after Yes: plan {plan_id}")
+        return "AutoCAD-MCP was paused while the box was open. Nothing changed."
+
+    try:
+        bak = backup(d)
+    except OSError as err:
+        return f"Backup failed ({err}). Nothing changed."
+
+    done, failed = 0, []
+    d.StartUndoMark()
+    try:
+        for e in ents:
+            try:
+                p["apply_one"](e); done += 1
+            except pythoncom.com_error as err:
+                failed.append(f"{e.Handle}: {err}")
+    finally:
+        d.EndUndoMark()
+    log(f"  APPLIED plan {plan_id}: {done} done, {len(failed)} failed, backup {bak}")
+    report = f"Applied to {done} of {len(ents)} entities. Backup: {bak}"
+    if failed:
+        report += "\nFailed: " + "; ".join(failed[:10])
+    return report
+
+
+# =====================================================================
+# DRAFTING JOBS: drawing_info -> dry_run_steps -> preview_and_approve -> verify_job
+# =====================================================================
+def P(x, y):
+    return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, (float(x), float(y), 0.0))
+
+
+def P2D(points):
+    flat = []
+    for x, y in points:
+        flat += [float(x), float(y)]
+    return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, tuple(flat))
+
+
+@mcp.tool()
+@logged
+def drawing_info() -> str:
+    """READ-ONLY. What Claude needs before drafting: units, scales, extents, current layer,
+    layers (color, locked, frozen, off), text styles, dimension styles, block definitions."""
+    d = doc()
+    g = d.GetVariable
+    def var(n):
+        try:
+            v = g(n)
+            return [round(c, 4) for c in v][:2] if isinstance(v, (tuple, list)) else v
+        except Exception:
+            return None
+    layers = [{"name": l.Name, "color": l.color, "locked": bool(l.Lock), "frozen": bool(l.Freeze),
+               "on": bool(l.LayerOn)} for l in d.Layers]
+    blocks = []
+    for b in d.Blocks:
+        n = b.Name
+        if n.startswith("*") or getattr(b, "IsXRef", False) or getattr(b, "IsLayout", False):
+            continue
+        blocks.append(n)
+    return json.dumps({
+        "drawing": d.Name, "insunits": var("INSUNITS"), "lunits": var("LUNITS"),
+        "dimscale": var("DIMSCALE"), "ltscale": var("LTSCALE"), "textsize": var("TEXTSIZE"),
+        "current_layer": var("CLAYER"), "current_textstyle": var("TEXTSTYLE"), "current_dimstyle": var("DIMSTYLE"),
+        "extmin": var("EXTMIN"), "extmax": var("EXTMAX"),
+        "text_styles": [t.Name for t in d.TextStyles], "dim_styles": [t.Name for t in d.DimStyles],
+        "layers": layers[:400], "blocks": blocks[:400]})
+
+
+NEW_TYPES = {"line", "pline", "rect", "circle", "arc", "text", "mtext", "insert_block", "dim_aligned", "create_layer"}
+EDIT_TYPES = {"move", "copy", "rotate", "scale", "erase", "set_layer", "set_text", "set_text_height", "offset"}
+
+
+def _num(s, k, default=None, positive=False):
+    v = s.get(k, default)
+    if v is None:
+        raise ValueError(f"'{k}' is missing")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{k}' must be a number")
+    if not math.isfinite(v) or abs(v) > 1e9:
+        raise ValueError(f"'{k}' is out of range")
+    if positive and v <= 0:
+        raise ValueError(f"'{k}' must be greater than 0")
+    return v
+
+
+def _validate(d, steps, layer_names, locked, block_names):
+    """Checks every step without touching the drawing. Returns preview lines and the
+    'before' fingerprint of every existing entity the plan will edit."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty list")
+    if len(steps) > MAX_STEPS:
+        raise ValueError(f"{len(steps)} steps, more than the limit of {MAX_STEPS}")
+    planned_layers, lines, touched, new_count = set(), [], {}, 0
+    makes = {}   # step number -> True if the step creates entities ($n references)
+    clayer = d.GetVariable("CLAYER")
+    for i, s in enumerate(steps, 1):
+        if not isinstance(s, dict):
+            raise ValueError(f"step {i}: must be an object")
+        t = str(s.get("type", "")).lower()
+        try:
+            if t not in NEW_TYPES | EDIT_TYPES:
+                raise ValueError(f"unknown type '{t}'. Allowed: {', '.join(sorted(NEW_TYPES | EDIT_TYPES))}")
+            if t == "create_layer":
+                name = str(s.get("name", "")).strip()
+                if not name: raise ValueError("'name' is missing")
+                if name in layer_names: raise ValueError(f"layer '{name}' already exists")
+                planned_layers.add(name)
+                lines.append(f"{i}. new layer {name}")
+                continue
+            if t in NEW_TYPES:
+                lay = s.get("layer") or clayer
+                if lay not in layer_names and lay not in planned_layers:
+                    raise ValueError(f"layer '{lay}' does not exist (add a create_layer step first)")
+                if lay in locked: raise ValueError(f"layer '{lay}' is locked")
+                if t == "line":
+                    desc = f"line ({_num(s,'x1'):g},{_num(s,'y1'):g}) to ({_num(s,'x2'):g},{_num(s,'y2'):g})"
+                elif t == "rect":
+                    x1, y1, x2, y2 = _num(s,'x1'), _num(s,'y1'), _num(s,'x2'), _num(s,'y2')
+                    if x1 == x2 or y1 == y2: raise ValueError("rectangle has zero width or height")
+                    desc = f"rectangle ({x1:g},{y1:g}) to ({x2:g},{y2:g}), {abs(x2-x1):g} x {abs(y2-y1):g}"
+                elif t == "pline":
+                    pts = s.get("points")
+                    if not isinstance(pts, list) or len(pts) < 2: raise ValueError("'points' needs 2 or more [x,y]")
+                    for pt in pts:
+                        _num({"x": pt[0], "y": pt[1]}, "x"); _num({"x": pt[0], "y": pt[1]}, "y")
+                    desc = f"polyline {len(pts)} points{' closed' if s.get('closed') else ''}"
+                elif t == "circle":
+                    desc = f"circle centre ({_num(s,'x'):g},{_num(s,'y'):g}) r {_num(s,'r',positive=True):g}"
+                elif t == "arc":
+                    desc = (f"arc centre ({_num(s,'x'):g},{_num(s,'y'):g}) r {_num(s,'r',positive=True):g} "
+                            f"{_num(s,'start_deg'):g} to {_num(s,'end_deg'):g} deg")
+                elif t in ("text", "mtext"):
+                    txt = str(s.get("text", ""))
+                    if not txt: raise ValueError("'text' is empty")
+                    h = _num(s, "height", positive=True)
+                    if t == "mtext": _num(s, "width", positive=True)
+                    desc = f"{t} '{txt[:30]}' h {h:g} at ({_num(s,'x'):g},{_num(s,'y'):g})"
+                elif t == "insert_block":
+                    name = str(s.get("name", ""))
+                    if name not in block_names: raise ValueError(f"block '{name}' is not defined in this drawing")
+                    desc = (f"block {name} at ({_num(s,'x'):g},{_num(s,'y'):g}) scale {_num(s,'scale',1,True):g} "
+                            f"rot {_num(s,'rotation_deg',0):g}")
+                elif t == "dim_aligned":
+                    desc = f"dimension ({_num(s,'x1'):g},{_num(s,'y1'):g}) to ({_num(s,'x2'):g},{_num(s,'y2'):g})"
+                    _num(s, "tx"); _num(s, "ty")
+                new_count += 1
+                makes[i] = True
+                lines.append(f"{i}. ADD {desc} on {lay}")
+                continue
+            # edit steps
+            refs = s.get("handles")
+            if isinstance(refs, str): refs = [refs]
+            if not isinstance(refs, list) or not refs: raise ValueError("'handles' is missing")
+            for r in refs:
+                r = str(r)
+                if r.startswith("$"):
+                    n = int(r[1:]) if r[1:].isdigit() else 0
+                    if not makes.get(n) or n >= i:
+                        raise ValueError(f"'{r}' must point to an earlier step that creates entities")
+                    continue
+                try:
+                    e = d.HandleToObject(r)
+                except Exception:
+                    raise ValueError(f"handle {r} does not exist")
+                if e.Layer in locked: raise ValueError(f"handle {r} is on locked layer {e.Layer}")
+                touched[r] = (e.ObjectName, e.Layer, _bbox(e))
+            n = len(refs)
+            if t == "move":
+                desc = f"MOVE {n} by ({_num(s,'dx'):g},{_num(s,'dy'):g})"
+            elif t == "copy":
+                desc = f"COPY {n} by ({_num(s,'dx'):g},{_num(s,'dy'):g})"; makes[i] = True; new_count += n
+            elif t == "rotate":
+                desc = f"ROTATE {n} {_num(s,'deg'):g} deg about ({_num(s,'x'):g},{_num(s,'y'):g})"
+            elif t == "scale":
+                desc = f"SCALE {n} x{_num(s,'factor',positive=True):g} about ({_num(s,'x'):g},{_num(s,'y'):g})"
+            elif t == "erase":
+                desc = f"ERASE {n} (shown red in preview)"
+            elif t == "set_layer":
+                lay = str(s.get("layer", ""))
+                if lay not in layer_names and lay not in planned_layers: raise ValueError(f"layer '{lay}' does not exist")
+                if lay in locked: raise ValueError(f"layer '{lay}' is locked")
+                desc = f"LAYER of {n} -> {lay}"
+            elif t == "set_text":
+                if "text" not in s: raise ValueError("'text' is missing")
+                desc = f"TEXT of {n} -> '{str(s['text'])[:30]}'"
+            elif t == "set_text_height":
+                desc = f"TEXT HEIGHT of {n} -> {_num(s,'height',positive=True):g}"
+            elif t == "offset":
+                desc = f"OFFSET {n} by {_num(s,'distance'):g}"; makes[i] = True; new_count += n
+            lines.append(f"{i}. {desc}")
+        except ValueError as err:
+            raise ValueError(f"step {i} ({t or '?'}): {err}")
+    if new_count + len(touched) > MAX_ENTITIES:
+        raise ValueError(f"plan touches more than {MAX_ENTITIES} entities")
+    return lines, touched
+
+
+@mcp.tool()
+@logged
+def dry_run_steps(strategy: str, assumptions: str, steps: list[dict]) -> str:
+    """DRY RUN for any drafting job. Changes nothing. strategy: what you will do and why.
+    assumptions: every size/layer/position you assumed (the user sees these). steps: list of
+    objects, coordinates in drawing units, angles in degrees, 'layer' optional (default current):
+      {"type":"line","x1","y1","x2","y2"}   {"type":"rect","x1","y1","x2","y2"}
+      {"type":"pline","points":[[x,y],...],"closed":true}   {"type":"circle","x","y","r"}
+      {"type":"arc","x","y","r","start_deg","end_deg"}
+      {"type":"text","x","y","text","height","rotation_deg"}  {"type":"mtext","x","y","width","text","height"}
+      {"type":"insert_block","name","x","y","scale","rotation_deg","attributes":{"TAG":"value"}}
+      {"type":"dim_aligned","x1","y1","x2","y2","tx","ty"}   {"type":"create_layer","name","color"}
+      {"type":"move"|"copy","handles":[...],"dx","dy"}  {"type":"rotate","handles","x","y","deg"}
+      {"type":"scale","handles","x","y","factor"}  {"type":"erase","handles"}
+      {"type":"set_layer","handles","layer"}  {"type":"set_text","handles","text"}
+      {"type":"set_text_height","handles","height"}  {"type":"offset","handles","distance"}
+    handles may be existing handles or "$n" = everything created by earlier step n."""
+    if not strategy.strip() or not assumptions.strip():
+        return "Write the strategy and the assumptions first (the user reads them). No plan created."
+    d = doc()
+    layer_names = {l.Name for l in d.Layers}
+    locked = locked_layers(d)
+    block_names = {b.Name for b in d.Blocks if not b.Name.startswith("*")}
+    try:
+        lines, touched = _validate(d, steps, layer_names, locked, block_names)
+    except ValueError as err:
+        return f"Plan not valid: {err}. No plan created."
+    for h in touched:
+        try: d.HandleToObject(h).Highlight(True)
+        except Exception: pass
+    pid = uuid.uuid4().hex[:8]
+    PLANS[pid] = {"kind": "steps", "dwg": d.FullName, "created": time.time(), "steps": steps,
+                  "strategy": strategy, "assumptions": assumptions, "lines": lines, "touched": touched}
+    log(f"  PLAN {pid} STRATEGY: {strategy[:300]} | ASSUMPTIONS: {assumptions[:300]}")
+    return json.dumps({"plan_id": pid, "status": "NOT applied - dry run only", "steps": lines,
+                       "existing_entities_touched": len(touched),
+                       "next": "preview_and_approve(plan_id) draws the preview; the user clicks Keep or Undo",
+                       "expires_minutes": PLAN_TTL_SECONDS // 60})
+
+
+def _run_step(d, s, created_by, i, undo):
+    """Runs one step. Every change is recorded in undo so it can be reverted exactly."""
+    t = s["type"].lower()
+    ms = d.ModelSpace
+    lay = s.get("layer") or d.GetVariable("CLAYER")
+    new = []
+    if t == "create_layer":
+        l = d.Layers.Add(s["name"])
+        if s.get("color"): l.color = int(s["color"])
+        undo.append(("layer", s["name"]))
+        return []
+    if t == "line":
+        new = [ms.AddLine(P(s["x1"], s["y1"]), P(s["x2"], s["y2"]))]
+    elif t == "rect":
+        x1, y1, x2, y2 = (float(s[k]) for k in ("x1", "y1", "x2", "y2"))
+        e = ms.AddLightWeightPolyline(P2D([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])); e.Closed = True; new = [e]
+    elif t == "pline":
+        e = ms.AddLightWeightPolyline(P2D(s["points"]))
+        if s.get("closed"): e.Closed = True
+        new = [e]
+    elif t == "circle":
+        new = [ms.AddCircle(P(s["x"], s["y"]), float(s["r"]))]
+    elif t == "arc":
+        new = [ms.AddArc(P(s["x"], s["y"]), float(s["r"]), math.radians(float(s["start_deg"])),
+                         math.radians(float(s["end_deg"])))]
+    elif t == "text":
+        e = ms.AddText(str(s["text"]), P(s["x"], s["y"]), float(s["height"]))
+        e.Rotation = math.radians(float(s.get("rotation_deg", 0))); new = [e]
+    elif t == "mtext":
+        e = ms.AddMText(P(s["x"], s["y"]), float(s["width"]), str(s["text"]))
+        e.Height = float(s["height"]); new = [e]
+    elif t == "insert_block":
+        sc = float(s.get("scale", 1))
+        e = ms.InsertBlock(P(s["x"], s["y"]), s["name"], sc, sc, sc, math.radians(float(s.get("rotation_deg", 0))))
+        vals = {str(k).upper(): str(v) for k, v in (s.get("attributes") or {}).items()}
+        if vals and e.HasAttributes:
+            for a in e.GetAttributes():
+                if a.TagString.upper() in vals:
+                    a.TextString = vals[a.TagString.upper()]
+        new = [e]
+    elif t == "dim_aligned":
+        new = [ms.AddDimAligned(P(s["x1"], s["y1"]), P(s["x2"], s["y2"]), P(s["tx"], s["ty"]))]
+    if new:
+        for e in new:
+            e.Layer = lay
+            undo.append(("created", e.Handle))
+        return new
+
+    # edit steps
+    refs = s["handles"] if isinstance(s["handles"], list) else [s["handles"]]
+    ents = []
+    for r in refs:
+        r = str(r)
+        ents += created_by.get(int(r[1:]), []) if r.startswith("$") else [d.HandleToObject(r)]
+    out = []
+    for e in ents:
+        if t == "move":
+            e.Move(P(0, 0), P(s["dx"], s["dy"])); undo.append(("move", e.Handle, float(s["dx"]), float(s["dy"])))
+        elif t == "copy":
+            c = e.Copy(); c.Move(P(0, 0), P(s["dx"], s["dy"])); undo.append(("created", c.Handle)); out.append(c)
+        elif t == "rotate":
+            rad = math.radians(float(s["deg"]))
+            e.Rotate(P(s["x"], s["y"]), rad); undo.append(("rotate", e.Handle, float(s["x"]), float(s["y"]), rad))
+        elif t == "scale":
+            f = float(s["factor"])
+            e.ScaleEntity(P(s["x"], s["y"]), f); undo.append(("scale", e.Handle, float(s["x"]), float(s["y"]), f))
+        elif t == "erase":
+            undo.append(("erase", e.Handle, e.color)); e.color = 1   # red until Keep
+        elif t == "set_layer":
+            undo.append(("prop", e.Handle, "Layer", e.Layer)); e.Layer = s["layer"]
+        elif t == "set_text":
+            undo.append(("prop", e.Handle, "TextString", e.TextString)); e.TextString = str(s["text"])
+        elif t == "set_text_height":
+            undo.append(("prop", e.Handle, "Height", e.Height)); e.Height = float(s["height"])
+        elif t == "offset":
+            for c in e.Offset(float(s["distance"])):
+                undo.append(("created", c.Handle)); out.append(c)
+    return out
+
+
+def _revert(d, undo):
+    """Undo everything the preview did, newest first. Returns the problems, if any."""
+    problems = []
+    for rec in reversed(undo):
+        try:
+            kind = rec[0]
+            if kind == "layer":
+                d.Layers.Item(rec[1]).Delete()
+                continue
+            e = d.HandleToObject(rec[1])
+            if kind == "created": e.Delete()
+            elif kind == "move": e.Move(P(rec[2], rec[3]), P(0, 0))
+            elif kind == "rotate": e.Rotate(P(rec[2], rec[3]), -rec[4])
+            elif kind == "scale": e.ScaleEntity(P(rec[2], rec[3]), 1.0 / rec[4])
+            elif kind == "erase": e.color = rec[2]
+            elif kind == "prop": setattr(e, rec[2], rec[3])
+        except Exception as err:
+            problems.append(f"{rec[0]} {rec[1]}: {str(err)[:60]}")
+    return problems
+
+
+def _zoom_to(d, handles):
+    boxes = []
+    for h in handles:
+        try:
+            b = _bbox(d.HandleToObject(h))
+            if b: boxes.append(b)
+        except Exception:
+            pass
+    if not boxes:
+        return
+    x1, y1 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    x2, y2 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+    pad = max(x2 - x1, y2 - y1, 1.0) * 0.25
+    try:
+        d.Application.ZoomWindow(P(x1 - pad, y1 - pad), P(x2 + pad, y2 + pad))
+    except Exception:
+        pass
+
+
+@mcp.tool()
+@logged
+def preview_and_approve(plan_id: str) -> str:
+    """Draws the plan in AutoCAD as a PREVIEW (a backup copy is saved first; erased items show red),
+    zooms to it, and asks the user Keep or Undo in a box on screen. Undo reverts everything."""
+    p = PLANS.get(plan_id)
+    if not p or p.get("kind") != "steps":
+        return "Unknown drafting plan. Run dry_run_steps first. Nothing changed."
+    if time.time() - p["created"] > PLAN_TTL_SECONDS:
+        PLANS.pop(plan_id, None)
+        return "Plan expired. Run dry_run_steps again. Nothing changed."
+    d = doc()
+    if d.FullName != p["dwg"]:
+        return "Active drawing changed since the dry run. Aborted. Nothing changed."
+    for h, before in p["touched"].items():
+        try:
+            e = d.HandleToObject(h)
+        except Exception:
+            return f"Entity {h} no longer exists. Run dry_run_steps again. Aborted. Nothing changed."
+        if (e.ObjectName, e.Layer, _bbox(e)) != tuple(before):
+            return f"Entity {h} changed since the dry run. Run dry_run_steps again. Aborted. Nothing changed."
+        e.Highlight(False)
+    PLANS.pop(plan_id, None)
+    try:
+        bak = backup(d)
+    except OSError as err:
+        return f"Backup failed ({err}). Nothing changed."
+
+    undo, created_by = [], {}
+    d.StartUndoMark()
+    try:
+        for i, s in enumerate(p["steps"], 1):
+            created_by[i] = _run_step(d, s, created_by, i, undo)
+    except Exception as err:
+        problems = _revert(d, undo)
+        d.EndUndoMark()
+        log(f"  PREVIEW FAILED plan {plan_id} at step {i}: {err}; revert problems: {problems}")
+        return (f"Step {i} failed in AutoCAD ({str(err)[:120]}). Preview reverted"
+                + (f" with problems: {problems}. Backup: {bak}" if problems else ". Nothing changed."))
+    handles = [r[1] for r in undo if r[0] != "layer"]
+    _zoom_to(d, handles)
+    try: d.Regen(1)
+    except Exception: pass
+
+    lines = p["lines"][:PREVIEW_LINES]
+    more = len(p["lines"]) - len(lines)
+    unsaved = "" if d.Saved else "\nNote: edits made before this were unsaved; the backup has the last SAVED version.\n"
+    msg = (f"{ntpath.basename(d.FullName)}\nPREVIEW IS DRAWN - look at the drawing now (you can zoom/pan; red = will be erased).\n\n"
+           f"Strategy: {p['strategy'][:250]}\nAssumptions: {p['assumptions'][:250]}\n\n" + "\n".join(lines)
+           + (f"\n... and {more} more steps" if more > 0 else "")
+           + f"\n\nYES = keep these changes        NO = undo everything\n{unsaved}Backup: {ntpath.basename(bak)}\nPlan {plan_id}")
+    ans = ctypes.windll.user32.MessageBoxW(0, msg, "AutoCAD-MCP - keep or undo?",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SYSTEMMODAL | MB_SETFOREGROUND)
+
+    if ans != IDYES or paused():
+        problems = _revert(d, undo)
+        d.EndUndoMark()
+        why = "Undone by user" if ans != IDYES else "Paused while the box was open"
+        log(f"  UNDONE plan {plan_id} ({why}); problems: {problems}")
+        if problems:
+            return f"{why}, but some items did not revert: {problems}. Backup: {bak}"
+        return f"{why}. Preview reverted. Nothing changed."
+
+    failed = []
+    for rec in undo:
+        if rec[0] == "erase":
+            try: d.HandleToObject(rec[1]).Delete()
+            except Exception as err: failed.append(f"erase {rec[1]}: {str(err)[:60]}")
+    d.EndUndoMark()
+    erased = {r[1] for r in undo if r[0] == "erase"}
+    kept = [h for h in dict.fromkeys(r[1] for r in undo if r[0] in ("created", "move", "rotate", "scale", "prop"))
+            if h not in erased]
+    DONE_JOBS[plan_id] = {"kept": kept, "erased": [r[1] for r in undo if r[0] == "erase"],
+                          "layers": [r[1] for r in undo if r[0] == "layer"], "steps": len(p["steps"])}
+    log(f"  KEPT plan {plan_id}: {len(kept)} entities, {len(DONE_JOBS[plan_id]['erased'])} erased, backup {bak}")
+    return json.dumps({"result": "KEPT by user", "plan_id": plan_id, "entities_added_or_changed": len(kept),
+                       "erased": len(DONE_JOBS[plan_id]["erased"]), "erase_failures": failed, "backup": bak,
+                       "next": "verify_job(plan_id), then check_layout / capture_png, then report to the user"})
+
+
+@mcp.tool()
+@logged
+def verify_job(plan_id: str) -> str:
+    """READ-ONLY. After Keep: confirms every added/changed entity exists (with its layer, bbox,
+    text) and every erased one is gone. Say the job is finished only if ok is true."""
+    j = DONE_JOBS.get(plan_id)
+    if not j:
+        return "No kept job with that id. Nothing to verify."
+    d = doc()
+    present, missing, still_there = [], [], []
+    for h in dict.fromkeys(j["kept"]):
+        try:
+            e = d.HandleToObject(h); present.append(_info(e, _bbox(e)))
+        except Exception:
+            missing.append(h)
+    for h in j["erased"]:
+        try:
+            d.HandleToObject(h); still_there.append(h)
+        except Exception:
+            pass
+    ok = not missing and not still_there
+    return json.dumps({"plan_id": plan_id, "ok": ok, "entities": present[:200], "missing": missing,
+                       "erase_not_done": still_there, "layers_created": j["layers"]})
+
+
+if __name__ == "__main__":
+    mcp.run()
