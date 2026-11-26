@@ -127,6 +127,7 @@ if ($acad) {
     $ans = Read-Host "      Let this installer add $Dest to AutoCAD's Trusted Locations and load the MCP ribbon tab? (Y/N)"
     if ($ans -match '^[Yy]') {
         try {
+            if ((Retry { $acad.Documents.Count }) -eq 0) { throw "No drawing is open in AutoCAD. Open any drawing, then run the installer again" }
             $doc = Retry { $acad.ActiveDocument }
             $trusted = [string](Retry { $doc.GetVariable("TRUSTEDPATHS") })
             if ($trusted -notlike "*$Dest*") { Retry { $doc.SetVariable("TRUSTEDPATHS", ($trusted.TrimEnd(";") + ";" + $Dest).TrimStart(";")) } | Out-Null }
