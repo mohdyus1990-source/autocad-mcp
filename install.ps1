@@ -131,12 +131,12 @@ if ($acad) {
             $trusted = [string](Retry { $doc.GetVariable("TRUSTEDPATHS") })
             if ($trusted -notlike "*$Dest*") { Retry { $doc.SetVariable("TRUSTEDPATHS", ($trusted.TrimEnd(";") + ";" + $Dest).TrimStart(";")) } | Out-Null }
             Ok "Trusted Locations"
-            $groups = Retry { $acad.MenuGroups }
-            for ($i = $groups.Count - 1; $i -ge 0; $i--) {
-                $g = $groups.Item($i)
-                if ($g.Name -eq "AUTOCAD-MCP") { Retry { $g.Unload() } | Out-Null }
+            # always go through $acad.MenuGroups: PowerShell splits a COM collection returned from a function
+            $n = Retry { $acad.MenuGroups.Count }
+            for ($i = $n - 1; $i -ge 0; $i--) {
+                if ((Retry { $acad.MenuGroups.Item($i).Name }) -eq "AUTOCAD-MCP") { Retry { $acad.MenuGroups.Item($i).Unload() } | Out-Null }
             }
-            Retry { $groups.Load($cuix) } | Out-Null
+            Retry { $acad.MenuGroups.Load($cuix) } | Out-Null
             Ok "MCP ribbon tab loaded - its commands load in every drawing"
             $manual = $false
         } catch { Warn "AutoCAD setup failed: $($_.Exception.Message). Do it by hand (see below)." }
