@@ -1,4 +1,4 @@
-# install.ps1 - AutoCAD-MCP v1.0 installer for Windows
+# install.ps1 - AutoCAD-MCP v1.1 installer for Windows
 # Created by Mohd Yusuf. MIT License.
 #
 # Run in PowerShell (normal user, not admin):
@@ -23,7 +23,7 @@ function Step($n, $text) { Write-Host ""; Write-Host "[$n/6] $text" -ForegroundC
 function Ok($text)   { Write-Host "      OK  $text" -ForegroundColor Green }
 function Warn($text) { Write-Host "      !!  $text" -ForegroundColor Yellow }
 
-Write-Host "AutoCAD-MCP v1.0 installer - created by Mohd Yusuf" -ForegroundColor White
+Write-Host "AutoCAD-MCP v1.1 installer - created by Mohd Yusuf" -ForegroundColor White
 Write-Host "Folder: $Dest"
 
 # ---------------------------------------------------------------- 1. uv
@@ -69,15 +69,15 @@ Ok "AutoCAD-MCP.cuix (MCP ribbon tab) points to the commands"
 Step 3 "Private Python with the add-ons"
 & uv venv --allow-existing --python 3.12 (Join-Path $Dest ".venv")
 if ($LASTEXITCODE -ne 0) { throw "uv venv failed." }
-& uv pip install --python $Py "mcp==1.30.0" pywin32 pillow
+& uv pip install --python $Py "mcp==1.30.0" pywin32 pillow openpyxl
 if ($LASTEXITCODE -ne 0) { throw "Installing the add-ons failed." }
-Ok "mcp 1.30.0, pywin32, pillow"
+Ok "mcp 1.30.0, pywin32, pillow, openpyxl"
 
 # ---------------------------------------------------------------- 4. self-check
 Step 4 "Check the server loads"
 $count = & $Py -c "import asyncio, sys; sys.path.insert(0, r'$Dest'); import autocad_mcp as a; print(len(asyncio.run(a.mcp.list_tools())))"
-if ($LASTEXITCODE -ne 0 -or "$count".Trim() -ne "16") { throw "Server check failed (got '$count', expected 16)." }
-Ok "16 commands"
+if ($LASTEXITCODE -ne 0 -or "$count".Trim() -ne "18") { throw "Server check failed (got '$count', expected 18)." }
+Ok "18 commands"
 
 # ---------------------------------------------------------------- 5. Claude config
 Step 5 "Add autocad-mcp to Claude Desktop"
@@ -148,7 +148,7 @@ if ($acad) {
 
 # ---------------------------------------------------------------- done
 Write-Host ""
-Write-Host "Installed AutoCAD-MCP v1.0 in $Dest" -ForegroundColor Green
+Write-Host "Installed AutoCAD-MCP v1.1 in $Dest" -ForegroundColor Green
 Write-Host "Created by Mohd Yusuf - AI with your approval, not AI in control."
 Write-Host ""
 Write-Host "NEXT:"

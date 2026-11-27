@@ -1,4 +1,4 @@
-# AutoCAD-MCP v1.0
+# AutoCAD-MCP v1.1
 
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
@@ -52,6 +52,22 @@ Then:
 
 Claude always: studies → strategy & assumptions → dry run → preview → **you click Keep or Undo** → verify → reports done.
 
+## P&ID off-page connectors (OPC) — new in v1.1
+
+Open the P&ID sheets in AutoCAD, connect to one, and ask Claude: *"number the OPC connectors"*.
+
+1. `opc_scan` (read-only) reads every open sheet: its own number from the title block, and every OPC
+   (target sheet on the left, connector number on the right, description above).
+2. Each OPC is paired with its partner on the other sheet. Numbers run **per sheet pair** (01, 02 …),
+   the same on both ends; agreed numbers are kept. Missing partners, both-ends-FROM/TO, and
+   description mismatches are flagged, and matching descriptions are proposed.
+3. An Excel log is written to `_mcp_reports` beside the drawing.
+4. `opc_plan` turns the changes for the **connected** sheet into a dry run → preview → **Keep / Undo**.
+   Switch to the next sheet, click **MCP Allow**, repeat.
+
+Block and tag names live in `opc_config.json` (created on first use): `opc_blocks`, `sheet_tag`,
+`connector_tag`, `description_tag`, `title_block_tags`.
+
 ## AutoCAD commands (yours — Claude cannot run them)
 
 | Command | Does |
@@ -68,7 +84,7 @@ and loads `AutoCAD-MCP.lsp` in every drawing. Remove it with `CUIUNLOAD` > AUTOC
 ## What Claude can do (v1.0)
 
 Draw: line, polyline, rectangle, circle, arc, text, mtext, insert block (with attributes), aligned dimension, new layer.
-Edit: move, copy, rotate, scale, erase, change layer, change text, change text height, offset.
+Edit: move, copy, rotate, scale, erase, change layer, change text, change text height, offset, change block attribute.
 Read: layers, blocks, drawing info, entities in an area, layout QC (text height, upside-down, overlaps), screenshot.
 
 ## Know the limits

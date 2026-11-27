@@ -1,4 +1,4 @@
-# autocad_mcp.py - AutoCAD-MCP v1.0 (26 Nov 2026)
+# autocad_mcp.py - AutoCAD-MCP v1.1 (27 Nov 2026)
 # Created by Mohd Yusuf. MIT License.
 #
 # WHAT THIS IS: a human-approval gate, NOT a sandbox.
@@ -15,6 +15,8 @@
 #     in AutoCAD (MCPALLOW, valid 10 minutes), and the MCP tab's Pause button
 #     (MCPPAUSE) blocks every command except status. Claude has no command to
 #     allow a drawing or to un-pause.
+#   - v1.1: P&ID off-page connector (OPC) numbering across open sheets: opc_scan + opc_plan,
+#     set_attribute step, Excel log in _mcp_reports.
 #   - Drafting jobs: Claude studies the markup + drawing, writes a strategy and
 #     assumptions, dry-runs a list of fixed step types (draw, insert block, text, dim,
 #     move, copy, rotate, scale, erase, change layer/text), then preview_and_approve
@@ -250,7 +252,7 @@ def disconnect_drawing() -> str:
 def status() -> str:
     """READ-ONLY. AutoCAD version, active drawing, connected drawing, open plans, log file."""
     out = {"connected_drawing": SESSION.get("path"), "open_plans": len(PLANS), "log_file": LOG_FILE,
-           "app": "AutoCAD-MCP v1.0 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
+           "app": "AutoCAD-MCP v1.1 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
            "gate": "dry run -> Yes/No box -> backup -> apply", "session_hours": SESSION_HOURS}
     try:
         a = app()
@@ -612,7 +614,8 @@ def drawing_info() -> str:
 
 
 NEW_TYPES = {"line", "pline", "rect", "circle", "arc", "text", "mtext", "insert_block", "dim_aligned", "create_layer"}
-EDIT_TYPES = {"move", "copy", "rotate", "scale", "erase", "set_layer", "set_text", "set_text_height", "offset"}
+EDIT_TYPES = {"move", "copy", "rotate", "scale", "erase", "set_layer", "set_text", "set_text_height", "offset",
+              "set_attribute"}
 
 
 def _num(s, k, default=None, positive=False):
@@ -732,6 +735,16 @@ def _validate(d, steps, layer_names, locked, block_names):
                 desc = f"TEXT of {n} -> '{str(s['text'])[:30]}'"
             elif t == "set_text_height":
                 desc = f"TEXT HEIGHT of {n} -> {_num(s,'height',positive=True):g}"
+            elif t == "set_attribute":
+                tag = str(s.get("tag", "")).upper(); idx = int(s.get("index", 0))
+                if not tag or "text" not in s: raise ValueError("'tag' and 'text' are required")
+                for r in refs:
+                    if str(r).startswith("$"): continue
+                    e = d.HandleToObject(str(r))
+                    if not getattr(e, "HasAttributes", False): raise ValueError(f"handle {r} has no attributes")
+                    if len([a for a in e.GetAttributes() if a.TagString.upper() == tag]) <= idx:
+                        raise ValueError(f"handle {r} has no attribute {tag} #{idx}")
+                desc = f"ATTRIBUTE {tag}{'#' + str(idx) if idx else ''} of {n} -> '{str(s['text'])[:30]}'"
             elif t == "offset":
                 desc = f"OFFSET {n} by {_num(s,'distance'):g}"; makes[i] = True; new_count += n
             lines.append(f"{i}. {desc}")
@@ -758,6 +771,7 @@ def dry_run_steps(strategy: str, assumptions: str, steps: list[dict]) -> str:
       {"type":"scale","handles","x","y","factor"}  {"type":"erase","handles"}
       {"type":"set_layer","handles","layer"}  {"type":"set_text","handles","text"}
       {"type":"set_text_height","handles","height"}  {"type":"offset","handles","distance"}
+      {"type":"set_attribute","handles","tag","index"(0 = first attribute with that tag),"text"}
     handles may be existing handles or "$n" = everything created by earlier step n."""
     if not strategy.strip() or not assumptions.strip():
         return "Write the strategy and the assumptions first (the user reads them). No plan created."
@@ -856,6 +870,10 @@ def _run_step(d, s, created_by, i, undo):
             undo.append(("prop", e.Handle, "TextString", e.TextString)); e.TextString = str(s["text"])
         elif t == "set_text_height":
             undo.append(("prop", e.Handle, "Height", e.Height)); e.Height = float(s["height"])
+        elif t == "set_attribute":
+            tag = str(s["tag"]).upper(); idx = int(s.get("index", 0))
+            a = [x for x in e.GetAttributes() if x.TagString.upper() == tag][idx]
+            undo.append(("attr", e.Handle, tag, idx, a.TextString)); a.TextString = str(s["text"])
         elif t == "offset":
             for c in e.Offset(float(s["distance"])):
                 undo.append(("created", c.Handle)); out.append(c)
@@ -878,6 +896,8 @@ def _revert(d, undo):
             elif kind == "scale": e.ScaleEntity(P(rec[2], rec[3]), 1.0 / rec[4])
             elif kind == "erase": e.color = rec[2]
             elif kind == "prop": setattr(e, rec[2], rec[3])
+            elif kind == "attr":
+                [x for x in e.GetAttributes() if x.TagString.upper() == rec[2]][rec[3]].TextString = rec[4]
         except Exception as err:
             problems.append(f"{rec[0]} {rec[1]}: {str(err)[:60]}")
     return problems
@@ -972,7 +992,7 @@ def preview_and_approve(plan_id: str) -> str:
             except Exception as err: failed.append(f"erase {rec[1]}: {str(err)[:60]}")
     d.EndUndoMark()
     erased = {r[1] for r in undo if r[0] == "erase"}
-    kept = [h for h in dict.fromkeys(r[1] for r in undo if r[0] in ("created", "move", "rotate", "scale", "prop"))
+    kept = [h for h in dict.fromkeys(r[1] for r in undo if r[0] in ("created", "move", "rotate", "scale", "prop", "attr"))
             if h not in erased]
     DONE_JOBS[plan_id] = {"kept": kept, "erased": [r[1] for r in undo if r[0] == "erase"],
                           "layers": [r[1] for r in undo if r[0] == "layer"], "steps": len(p["steps"])}
@@ -1005,6 +1025,283 @@ def verify_job(plan_id: str) -> str:
     ok = not missing and not still_there
     return json.dumps({"plan_id": plan_id, "ok": ok, "entities": present[:200], "missing": missing,
                        "erase_not_done": still_there, "layers_created": j["layers"]})
+
+
+# =====================================================================
+# P&ID OPC (off-page connector) NUMBERING
+#   opc_scan  - READ-ONLY: every OPC in every OPEN drawing, paired across sheets,
+#               numbers proposed per sheet pair, mismatches flagged, Excel log written.
+#   opc_plan  - builds a dry-run plan (set_attribute steps) for the CONNECTED drawing only;
+#               then preview_and_approve as for any job. One sheet at a time, your Yes each time.
+# Settings: opc_config.json beside this file (created on first use; edit to match your blocks).
+# =====================================================================
+import difflib, re
+
+OPC_CONFIG_FILE = os.path.join(HERE, "opc_config.json")
+OPC_DEFAULTS = {
+    "opc_blocks": ["opc", "BMCD_PAGECON_1"],          # block names (xref prefix ignored), case-insensitive
+    "sheet_tag": "SHEET_NO",                         # left cell: the OTHER sheet's drawing number
+    "connector_tag": "CONNECTOR_ID",                 # right cell: 01, 02 ...
+    "description_tag": "DESCRIPTION",                # text above (may repeat for several lines)
+    "title_block_tags": ["DWG_NO", "DWGNO", "DWG_NUMBER", "DRAWING_NO", "DRAWING_NUMBER",
+                         "DRAWINGNUMBER", "SHEET_NUMBER", "SHEETNO", "DOC_NO", "DOCUMENT_NUMBER"],
+    "number_width": 2,                               # 1 -> "01"
+}
+OPC_LAST = {}
+
+
+def opc_config():
+    cfg = dict(OPC_DEFAULTS)
+    if os.path.exists(OPC_CONFIG_FILE):
+        try:
+            with open(OPC_CONFIG_FILE, encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    else:
+        with open(OPC_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(OPC_DEFAULTS, f, indent=2)
+    return cfg
+
+
+def _bname(e):
+    try: n = e.EffectiveName
+    except Exception: n = e.Name
+    return n.split("|")[-1].upper()
+
+
+def _attrs(e):
+    out = []
+    try:
+        if e.HasAttributes:
+            out = [(a.TagString.upper(), a.TextString) for a in e.GetAttributes()]
+    except Exception:
+        pass
+    return out
+
+
+def _sheet_number(d, cfg):
+    """The drawing's own number, from a title block attribute in any layout (model space last)."""
+    tags = [t.upper() for t in cfg["title_block_tags"]]
+    opc = {b.upper() for b in cfg["opc_blocks"]}
+    spaces = []
+    try:
+        for lay in d.Layouts:
+            if lay.Name != "Model": spaces.append(lay.Block)
+    except Exception:
+        pass
+    spaces.append(d.ModelSpace)
+    for sp in spaces:
+        for e in sp:
+            if e.ObjectName != "AcDbBlockReference" or _bname(e) in opc: continue
+            for tag, val in _attrs(e):
+                if tag in tags and val.strip():
+                    return val.strip(), f"{_bname(e)}.{tag}"
+    return None, None
+
+
+def _core(lines):
+    t = " ".join(x.strip() for x in lines if x.strip()).upper()
+    t = re.sub(r"\s+", " ", t)
+    m = re.match(r"^(FROM|TO)\b\s*", t)
+    return (m.group(1) if m else ""), (t[m.end():] if m else t)
+
+
+def _read_opcs(d, cfg):
+    opc = {b.upper() for b in cfg["opc_blocks"]}
+    st, ct, dt = cfg["sheet_tag"].upper(), cfg["connector_tag"].upper(), cfg["description_tag"].upper()
+    out = []
+    for e in d.ModelSpace:
+        if e.ObjectName != "AcDbBlockReference" or _bname(e) not in opc: continue
+        at = _attrs(e)
+        desc = [v for t, v in at if t == dt]
+        direction, core = _core(desc)
+        ip = e.InsertionPoint
+        out.append({"handle": e.Handle, "block": _bname(e), "target": next((v.strip() for t, v in at if t == st), ""),
+                    "connector": next((v.strip() for t, v in at if t == ct), ""), "desc_lines": desc,
+                    "dir": direction, "core": core, "x": round(ip[0], 3), "y": round(ip[1], 3),
+                    "rot": round(math.degrees(e.Rotation)) % 360})
+    return out
+
+
+def _num_ok(v):
+    return bool(re.fullmatch(r"\d{1,3}", v or ""))
+
+
+def _pair_sheets(sheets, cfg):
+    """sheets: {sheet_no: {"doc": path, "opcs": [...]}} -> (pairs, issues, proposals)."""
+    w = cfg["number_width"]
+    fmt = lambda n: str(n).zfill(w)
+    issues, props, pairs = [], [], []
+    names = sorted(sheets)
+    for s in names:
+        for o in sheets[s]["opcs"]:
+            if not o["target"]:
+                issues.append({"sheet": s, "handle": o["handle"], "issue": "OPC has no target sheet number (left cell blank)"})
+            elif o["target"] not in sheets:
+                issues.append({"sheet": s, "handle": o["handle"],
+                               "issue": f"target sheet {o['target']} is not open - not checked"})
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            la = [o for o in sheets[a]["opcs"] if o["target"] == b]
+            lb = [o for o in sheets[b]["opcs"] if o["target"] == a]
+            # match by description similarity, best first
+            cand = sorted(((difflib.SequenceMatcher(None, x["core"], y["core"]).ratio(), ia, ib)
+                           for ia, x in enumerate(la) for ib, y in enumerate(lb)), reverse=True)
+            ua, ub, matched = set(), set(), []
+            for r, ia, ib in cand:
+                if ia in ua or ib in ub: continue
+                ua.add(ia); ub.add(ib); matched.append((la[ia], lb[ib], r))
+            for ia, x in enumerate(la):
+                if ia not in ua:
+                    issues.append({"sheet": a, "handle": x["handle"], "issue": f"no partner OPC on {b} pointing back to {a}"})
+            for ib, y in enumerate(lb):
+                if ib not in ub:
+                    issues.append({"sheet": b, "handle": y["handle"], "issue": f"no partner OPC on {a} pointing back to {b}"})
+            # numbers: keep agreed valid numbers, then fill the rest in drawing order on sheet a
+            used, todo = set(), []
+            for x, y, r in sorted(matched, key=lambda m: (-m[0]["y"], m[0]["x"])):
+                nx, ny = x["connector"], y["connector"]
+                keep = None
+                if _num_ok(nx) and nx == ny and int(nx) not in used: keep = int(nx)
+                elif _num_ok(nx) and not ny and int(nx) not in used: keep = int(nx)
+                elif _num_ok(ny) and not nx and int(ny) not in used: keep = int(ny)
+                if keep is None: todo.append((x, y, r))
+                else: used.add(keep); pairs.append([x, y, r, keep])
+            n = 1
+            for x, y, r in todo:
+                while n in used: n += 1
+                used.add(n); pairs.append([x, y, r, n])
+            for x, y, r, num in [p for p in pairs if p[0] in la]:
+                for side, o, s in ((a, x, a), (b, y, b)):
+                    if o["connector"] != fmt(num):
+                        props.append({"sheet": s, "handle": o["handle"], "what": "connector",
+                                      "tag": cfg["connector_tag"].upper(), "index": 0,
+                                      "old": o["connector"], "new": fmt(num)})
+                if x["dir"] and x["dir"] == y["dir"]:
+                    issues.append({"sheet": a, "handle": x["handle"],
+                                   "issue": f"both ends say '{x['dir']}' (with {b} {y['handle']}) - one should be FROM, the other TO"})
+                if x["core"] != y["core"]:
+                    src, dst = (x, y) if len(x["core"]) >= len(y["core"]) else (y, x)
+                    dsheet = b if dst is y else a
+                    issues.append({"sheet": dsheet, "handle": dst["handle"],
+                                   "issue": f"description differs from partner (match {r:.0%})"})
+                    # propose dst lines = src lines with the FROM/TO word swapped
+                    for li, line in enumerate(src["desc_lines"]):
+                        new = line
+                        m = re.match(r"^\s*(FROM|TO)\b", line, re.I)
+                        if li == 0 and m:
+                            word = {"FROM": "TO", "TO": "FROM"}[m.group(1).upper()]
+                            new = word + line[m.end():]
+                        old = dst["desc_lines"][li] if li < len(dst["desc_lines"]) else None
+                        if old is not None and old != new:
+                            props.append({"sheet": dsheet, "handle": dst["handle"], "what": "description",
+                                          "tag": cfg["description_tag"].upper(), "index": li, "old": old, "new": new})
+    return pairs, issues, props
+
+
+def _write_log(folder, sheets, pairs, issues, props):
+    os.makedirs(folder, exist_ok=True)
+    stamp = f"{datetime.datetime.now():%Y%m%d_%H%M%S}"
+    rows = []
+    partner = {}
+    for x, y, r, num in pairs:
+        partner[x["handle"]] = (y, r); partner[y["handle"]] = (x, r)
+    bysheet = {}
+    for s, v in sheets.items():
+        for o in v["opcs"]:
+            p, r = partner.get(o["handle"], (None, None))
+            iss = "; ".join(i["issue"] for i in issues if i["handle"] == o["handle"] and i["sheet"] == s)
+            pr = [q for q in props if q["handle"] == o["handle"] and q["sheet"] == s]
+            newc = next((q["new"] for q in pr if q["what"] == "connector"), o["connector"])
+            newd = " / ".join(q["new"] for q in pr if q["what"] == "description")
+            rows.append([s, o["handle"], " / ".join(l for l in o["desc_lines"] if l.strip()), o["target"], o["connector"],
+                         newc, (f"{p['handle']}" if p else ""), (f"{r:.0%}" if r is not None else ""), iss, newd,
+                         "CHANGE - approve in AutoCAD" if pr else ("CHECK" if iss else "OK"), o["x"], o["y"]])
+    head = ["Sheet", "OPC handle", "Description", "To sheet", "Connector now", "Connector proposed",
+            "Partner handle", "Description match", "Issue", "Proposed description", "Action", "X", "Y"]
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill
+        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "OPC log"
+        ws.append(head)
+        for c in ws[1]: c.font = Font(bold=True)
+        for rw in rows:
+            ws.append(rw)
+            fill = {"OK": "E2F0D9", "CHECK": "FFF2CC"}.get(rw[10], "FCE4D6")
+            ws.cell(ws.max_row, 11).fill = PatternFill("solid", fgColor=fill)
+        for col, wdt in zip("ABCDEFGHIJKLM", (10, 11, 44, 10, 10, 12, 12, 12, 50, 44, 26, 9, 9)):
+            ws.column_dimensions[col].width = wdt
+        ws.freeze_panes = "A2"; ws.auto_filter.ref = ws.dimensions
+        path = os.path.join(folder, f"OPC_log_{stamp}.xlsx"); wb.save(path)
+    except ImportError:
+        import csv
+        path = os.path.join(folder, f"OPC_log_{stamp}.csv")
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            csv.writer(f).writerows([head] + rows)
+    return path, rows
+
+
+@mcp.tool()
+@logged
+def opc_scan() -> str:
+    """READ-ONLY. P&ID off-page connectors across ALL drawings open in AutoCAD: reads each sheet's
+    own number from its title block, pairs every OPC with its partner on the other sheet,
+    proposes connector numbers per sheet pair (01, 02 ...; same number on both ends), flags
+    problems, proposes matching descriptions, and writes an Excel log beside the connected
+    drawing (_mcp_reports). Changes nothing. Then opc_plan for the connected sheet."""
+    cfg = opc_config()
+    d0 = doc()
+    a = app()
+    sheets, notes = {}, []
+    for i in range(a.Documents.Count):
+        d = a.Documents.Item(i)
+        no, src = _sheet_number(d, cfg)
+        if not no:
+            notes.append(f"{d.Name}: sheet number not found in a title block (tags tried: "
+                         f"{', '.join(cfg['title_block_tags'][:4])}...). Add your tag to opc_config.json.")
+            continue
+        if no in sheets:
+            notes.append(f"{d.Name}: sheet number {no} is also used by {ntpath.basename(sheets[no]['doc'])} - skipped")
+            continue
+        sheets[no] = {"doc": d.FullName, "source": src, "opcs": _read_opcs(d, cfg)}
+    pairs, issues, props = _pair_sheets(sheets, cfg)
+    path, rows = _write_log(os.path.join(os.path.dirname(d0.FullName), "_mcp_reports"), sheets, pairs, issues, props)
+    OPC_LAST.clear(); OPC_LAST.update(sheets=sheets, props=props, time=time.time())
+    return json.dumps({
+        "open_sheets": {s: {"drawing": ntpath.basename(v["doc"]), "number_from": v["source"], "opcs": len(v["opcs"])}
+                        for s, v in sheets.items()},
+        "pairs_matched": len(pairs), "issues": issues[:80], "proposed_changes": len(props),
+        "changes_by_sheet": {s: len([q for q in props if q["sheet"] == s]) for s in sheets},
+        "notes": notes, "excel_log": path,
+        "next": "opc_plan() for the connected sheet, then preview_and_approve. Switch sheet + MCP Allow for each other sheet."})
+
+
+@mcp.tool()
+@logged
+def opc_plan(include_descriptions: bool = True) -> str:
+    """DRY RUN for the CONNECTED drawing: turns the latest opc_scan proposals for this sheet into
+    set_attribute steps (connector numbers, and description fixes if include_descriptions).
+    Changes nothing; returns a plan_id for preview_and_approve."""
+    if not OPC_LAST or time.time() - OPC_LAST["time"] > 600:
+        return "Run opc_scan first (results older than 10 minutes are not used). No plan created."
+    d = doc()
+    mine = [s for s, v in OPC_LAST["sheets"].items() if same_path(v["doc"], d.FullName)]
+    if not mine:
+        return "The connected drawing was not in the last opc_scan. Run opc_scan again. No plan created."
+    sheet = mine[0]
+    props = [q for q in OPC_LAST["props"] if q["sheet"] == sheet and (include_descriptions or q["what"] == "connector")]
+    if not props:
+        return f"Sheet {sheet}: nothing to change. No plan created."
+    steps = [{"type": "set_attribute", "handles": [q["handle"]], "tag": q["tag"], "index": q["index"], "text": q["new"]}
+             for q in props]
+    nconn = len([q for q in props if q["what"] == "connector"])
+    strategy = (f"P&ID OPC numbering on sheet {sheet}: set {nconn} connector numbers per sheet pair"
+                + (f" and {len(props) - nconn} description lines to match their partners" if len(props) > nconn else "") + ".")
+    assumptions = ("Partners matched by target sheet and description similarity across the open drawings; "
+                   "existing agreed numbers kept; new numbers in drawing order (top to bottom, left to right) "
+                   "on the lower-numbered sheet. Full list in the Excel log.")
+    return dry_run_steps(strategy, assumptions, steps)
 
 
 if __name__ == "__main__":
