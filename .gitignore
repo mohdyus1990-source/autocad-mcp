@@ -7,3 +7,4 @@ autocad_mcp_allow.txt
 MCP_PAUSED
 MCP_PRIVATE
 acaddoc.lsp
+opc_config.json

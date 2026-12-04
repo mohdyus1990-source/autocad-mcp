@@ -76,8 +76,8 @@ Ok "mcp 1.30.0, pywin32, pillow, openpyxl"
 # ---------------------------------------------------------------- 4. self-check
 Step 4 "Check the server loads"
 $count = & $Py -c "import asyncio, sys; sys.path.insert(0, r'$Dest'); import autocad_mcp as a; print(len(asyncio.run(a.mcp.list_tools())))"
-if ($LASTEXITCODE -ne 0 -or "$count".Trim() -ne "18") { throw "Server check failed (got '$count', expected 18)." }
-Ok "18 commands"
+if ($LASTEXITCODE -ne 0 -or "$count".Trim() -ne "19") { throw "Server check failed (got '$count', expected 19)." }
+Ok "19 commands"
 
 # ---------------------------------------------------------------- 5. Claude config
 Step 5 "Add autocad-mcp to Claude Desktop"

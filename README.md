@@ -1,4 +1,4 @@
-# AutoCAD-MCP v1.1
+# AutoCAD-MCP v1.3
 
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
@@ -52,21 +52,33 @@ Then:
 
 Claude always: studies → strategy & assumptions → dry run → preview → **you click Keep or Undo** → verify → reports done.
 
-## P&ID off-page connectors (OPC) — new in v1.1
+## One rule for the AI
 
-Open the P&ID sheets in AutoCAD, connect to one, and ask Claude: *"number the OPC connectors"*.
+While you work on a drawing, the AI must use **only the AutoCAD-MCP tools**. The server tells every
+client (Claude, Copilot, Codex) this when it starts and again when it connects to a drawing: no Desktop
+Commander, shell, scripts or other COM access to drawings. Those would skip your MCP Allow, dry run,
+Keep / Undo and privacy gates. If a step is not possible with the tools, the AI must say so and stop.
+For full certainty, turn other local tools (e.g. Desktop Commander) off in your AI client while you
+work on drawings.
 
-1. `opc_scan` (read-only) reads every open sheet: its own number from the title block, and every OPC
-   (target sheet on the left, connector number on the right, description above).
-2. Each OPC is paired with its partner on the other sheet. Numbers run **per sheet pair** (01, 02 …),
-   the same on both ends; agreed numbers are kept. Missing partners, both-ends-FROM/TO, and
-   description mismatches are flagged, and matching descriptions are proposed.
-3. An Excel log is written to `_mcp_reports` beside the drawing.
-4. `opc_plan` turns the changes for the **connected** sheet into a dry run → preview → **Keep / Undo**.
-   Switch to the next sheet, click **MCP Allow**, repeat.
+## P&ID off-page connectors (OPC) — v1.3
 
-Block and tag names live in `opc_config.json` (created on first use): `opc_blocks`, `sheet_tag`,
-`connector_tag`, `description_tag`, `title_block_tags`.
+Each OPC shows **referenced drawing | connector number**, e.g. `A-102 | 07` on A-101 and `A-101 | 07` on A-102.
+The connector number (right half) is written for confident pairs. A blank or wrong drawing number (left half) is written only when exactly one drawing fits the line trace (`apply_drawing_suggestions`, on by default; set it to `false` to only report it). Everything goes through dry run → preview → Keep / Undo. Never TO / FROM, never descriptions.
+
+- *"connect the OPCs"* → `opc_connect`: reads every open drawing (each layout = one drawing; number from the
+  title block, or you pick it once on screen), counts lines leaving / entering each drawing from the OPC arrow,
+  pairs each OPC with its partner (reciprocal reference + line number / existing number / description / pipe),
+  and dry-runs numbers for the connected drawing. Existing valid numbers are kept; ambiguous, one-sided,
+  duplicate and conflicting connectors are reported, not changed. The change log is saved first.
+- `preview_and_approve` → **Keep / Undo** on your screen.
+- *"verify / check the OPCs"* → `opc_verify`: every issue as ERROR / WARNING / INFORMATION (drawing, handle,
+  location, referenced drawing, connector, line number, expected, actual, action) and a **PASS / PASS WITH
+  WARNINGS / FAIL** result, plus an Excel report. After a kept plan it also checks the approved changes landed.
+
+Settings in `opc_config.json`: block and tag names, `pair_scope` (`sheet_pair` or `project`), `number_format`
+(`02`), `preserve_existing`, `reuse_retired_numbers`, `apply_drawing_suggestions`, `line_tag`, `line_number_regex`. Used numbers are kept in
+`_mcp_reports\opc_numbers_ledger.json` so retired numbers are not reused.
 
 ## AutoCAD commands (yours — Claude cannot run them)
 
