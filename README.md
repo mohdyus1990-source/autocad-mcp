@@ -1,4 +1,4 @@
-# AutoCAD-MCP v1.4.1
+# AutoCAD-MCP v1.5
 
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
@@ -61,7 +61,7 @@ Keep / Undo and privacy gates. If a step is not possible with the tools, the AI 
 For full certainty, turn other local tools (e.g. Desktop Commander) off in your AI client while you
 work on drawings.
 
-## P&ID off-page connectors (OPC) — v1.4
+## P&ID off-page connectors (OPC) — v1.5
 
 Each OPC shows **referenced drawing | connector number**, e.g. `A-102 | 07` on A-101 and `A-101 | 07` on A-102.
 The connector number (right half) is written for confident pairs. A blank or wrong drawing number (left half) is written only when exactly one drawing fits the line trace (`apply_drawing_suggestions`, on by default; set it to `false` to only report it). Everything goes through dry run → preview → Keep / Undo. Never TO / FROM, never descriptions.
@@ -71,7 +71,7 @@ The connector number (right half) is written for confident pairs. A blank or wro
   pairs each OPC with its partner (reciprocal reference + line number / existing number / description / pipe),
   and dry-runs numbers for the connected drawing. Existing valid numbers are kept; ambiguous, one-sided,
   duplicate and conflicting connectors are reported, not changed. The change log is saved first.
-- *"review the OPCs"* → `opc_review`: for every pair it could only match by position, AutoCAD zooms to the OPC, highlights it and its partner, and shows a suggestion (line number traced along the pipe, equipment at the pipe end, or partner by position): **Yes** accept / **No** skip / **Cancel** stop. Accepted ones go into one dry-run plan; each box shows both ends as `[drawing | number]` before → after. The review runs on screen while the chat waits; say *"done"* and Claude picks up the plan (`opc_review_status`).
+- *"review the OPCs"* → `opc_review`, **sheet by sheet**: first a suggested sheet order for the flow (suggestion only). Then per sheet one box with lines IN / OUT, every issue (wrong or missing drawing number, connector numbers that don't match, one-sided lines, arrows) and the suggested fixes as `[drawing | number]` before → after. **Yes** circles the issue OPCs in **red** (numbered), then their partners on the other sheets in **green**; then accept or skip that sheet. The circles are temporary (layer `MCP-REVIEW-TEMP`, removed afterwards). Everything accepted goes into one dry-run plan → one **Keep / Undo**. Say *"done"* when finished and Claude picks up the plan (`opc_review_status`).
 - *"show me 3C332"* → `opc_show`: zooms to that OPC and highlights it (view only).
 - `preview_and_approve` → **Keep / Undo** on your screen.
 - *"verify / check the OPCs"* → `opc_verify`: every issue as ERROR / WARNING / INFORMATION (drawing, handle,

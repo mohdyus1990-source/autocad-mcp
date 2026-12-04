@@ -1,4 +1,4 @@
-# autocad_mcp.py - AutoCAD-MCP v1.4.1 (4 Dec 2026)
+# autocad_mcp.py - AutoCAD-MCP v1.5 (4 Dec 2026)
 # Created by Mohd Yusuf. MIT License.
 #
 # WHAT THIS IS: a human-approval gate, NOT a sandbox.
@@ -15,6 +15,9 @@
 #     in AutoCAD (MCPALLOW, valid 10 minutes), and the MCP tab's Pause button
 #     (MCPPAUSE) blocks every command except status. Claude has no command to
 #     allow a drawing or to un-pause.
+#   - v1.5: opc_review goes sheet by sheet: summary box (issues + fixes incl. wrong / missing drawing numbers),
+#     issue OPCs circled red, partners circled green (temporary markers), accept per sheet; flow-order
+#     suggestion for the sheet sequence; one plan -> one Keep / Undo.
 #   - v1.4: opc_review (on-screen walk-through of Low pairs with suggestions: line number traced along the
 #     pipe, equipment at the pipe end, partner by position; Yes/No/Cancel), opc_show(handle) zoom + highlight,
 #     current_only scanning (default), reports for ACC / cloud drawings kept in a local folder.
@@ -273,7 +276,7 @@ def disconnect_drawing() -> str:
 def status() -> str:
     """READ-ONLY. AutoCAD version, active drawing, connected drawing, open plans, log file."""
     out = {"connected_drawing": SESSION.get("path"), "open_plans": len(PLANS), "log_file": LOG_FILE,
-           "app": "AutoCAD-MCP v1.4.1 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
+           "app": "AutoCAD-MCP v1.5 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
            "gate": "dry run -> Yes/No box -> backup -> apply", "session_hours": SESSION_HOURS}
     try:
         a = app()
@@ -1853,6 +1856,22 @@ def _analyse(sheets, off, dup, cfg, ledger):
             elif cands:
                 _iss(issues, "INFORMATION", o, "possible referenced drawings", " or ".join(cands), o["target_raw"] or "blank",
                      "Check which drawing this line continues on.")
+    for s in names:                          # drawing number exists but looks wrong: its drawing has no matching line
+        for o in sheets[s]["opcs"]:
+            if o["status"] != "Orphan" or o["target"] not in sheets or o["io"] == "?": continue
+            want = "IN" if o["io"] == "OUT" else "OUT"
+            cands = sorted({t for (back, t, io), l in loose.items() if back == s and io == want and l and t != o["target"]})
+            if len(cands) == 1:
+                t = cands[0]
+                _iss(issues, "WARNING", o, f"drawing number looks wrong: {o['target_raw']} has no matching line, "
+                                           f"{t} has an unmatched {want} line back to {s}", form(t), o["target_raw"],
+                     f"Change the left half to {form(t)} (offered in opc_review).")
+                sheet_props.append({"sheet": s, "doc": o["doc"], "handle": o["handle"], "tag": cfg["sheet_tag"].upper(),
+                                    "index": 0, "what": "sheet", "old": o["target_raw"], "new": form(t), "referenced": form(t),
+                                    "line_no": o["line_no"], "conf": "Medium", "review_only": True,
+                                    "reason": f"{o['target_raw']} has no matching line; only {t} has an unmatched {want} line back to {s}",
+                                    "display_old": f"{o['target_raw']} | {o['connector'] or '--'}",
+                                    "display_new": f"{form(t)} | {o['connector'] or '--'}"})
     # Level 2 numbering checks on matched pairs
     for p in pairs:
         x, y = p["x"], p["y"]
@@ -2186,7 +2205,7 @@ def opc_connect(current_only: bool = True) -> str:
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
     for n in notes:
         _iss(issues, "INFORMATION", None, n, "", "", "See note.")
-    mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium")]
+    mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium") and not q.get("review_only")]
     OPC_LAST.clear()
     rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC connector numbers",
                      {"next": "opc_review() walks you through the Low / unresolved OPCs on screen with suggestions"})
@@ -2219,61 +2238,172 @@ def _desc_index(o):
 REVIEW = {}       # background OPC review: state, result
 
 
+def _flow_order(sheets, pairs):
+    """Suggest a sheet order (within each series, e.g. PD-xx) in which lines mostly flow forward."""
+    w = {}
+    for S in sheets.values():
+        for o in S["opcs"]:
+            if o["io"] == "OUT" and o["target"] in sheets:
+                w[(o["sheet"], o["target"])] = w.get((o["sheet"], o["target"]), 0) + 1
+    series = {}
+    for s in sheets: series.setdefault(re.sub(r"[\d.]+$", "", s), []).append(s)
+    out = []
+    for pre, cur in series.items():
+        cur = sorted(cur)
+        if len(cur) < 3: continue
+        back = lambda order: sum(n for (a, b), n in w.items() if a in order and b in order and order.index(b) < order.index(a))
+        best, bb = list(cur), back(cur)
+        improved = True
+        while improved:
+            improved = False
+            for x in list(best):
+                for pos in range(len(best)):
+                    trial = [q for q in best if q != x]; trial.insert(pos, x)
+                    tb = back(trial)
+                    if tb < bb: best, bb, improved = trial, tb, True
+        if bb < back(cur):
+            moves = [f"{s_} to position {best.index(s_) + 1} (now {cur.index(s_) + 1})" for s_ in best if best.index(s_) != cur.index(s_)]
+            out.append({"series": pre, "current": cur, "suggested": best, "backward_links_now": back(cur),
+                        "backward_links_suggested": bb, "moves": moves})
+    return out
+
+
+MARK_LAYER = "MCP-REVIEW-TEMP"
+MARK_HANDLES = []
+
+
+def _marks_clear(d):
+    """Remove every temporary review marker (also left-overs from an interrupted review)."""
+    try:
+        try: d.SelectionSets.Item("MCPMARKS").Delete()
+        except Exception: pass
+        ss = d.SelectionSets.Add("MCPMARKS")
+        ss.Select(5, None, None, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_I2, [8]),
+                  VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_VARIANT, [MARK_LAYER]))     # 5 = all, filter by layer
+        if ss.Count: ss.Erase()
+        ss.Delete()
+    except Exception:
+        for h in list(MARK_HANDLES):
+            try: d.HandleToObject(h).Delete()
+            except Exception: pass
+    MARK_HANDLES.clear()
+    try:
+        if d.ActiveLayer.Name == MARK_LAYER: d.ActiveLayer = d.Layers.Item("0")
+        d.Layers.Item(MARK_LAYER).Delete()
+    except Exception:
+        pass
+
+
+def _marks(d, opcs, colour, numbered=True):
+    """Temporary circle (and number) around each OPC on layer MCP-REVIEW-TEMP. Removed after the review."""
+    try: lay = d.Layers.Item(MARK_LAYER)
+    except Exception: lay = d.Layers.Add(MARK_LAYER)
+    lay.color = colour
+    hs = []
+    for i, o in enumerate(opcs, 1):
+        tl = o.get("len", 1.6) * o["scale"]
+        cx, cy = o["x"] + o["ax"] * tl / 2, o["y"] + o["ay"] * tl / 2
+        c = d.ModelSpace.AddCircle(P(cx, cy), tl * 0.9); c.Layer = MARK_LAYER; hs.append(c.Handle)
+        if numbered:
+            t = d.ModelSpace.AddText(str(i), P(cx + tl * 0.9, cy + tl * 0.5), tl * 0.35); t.Layer = MARK_LAYER; hs.append(t.Handle)
+    MARK_HANDLES.extend(hs)
+    try: d.Regen(1)
+    except Exception: pass
+    return hs
+
+
+def _zoom_box(d, pts, pad=4.0):
+    if not pts: return
+    x1, y1 = min(p[0] for p in pts) - pad, min(p[1] for p in pts) - pad
+    x2, y2 = max(p[0] for p in pts) + pad, max(p[1] for p in pts) + pad
+    try: d.Application.ZoomWindow(P(x1, y1), P(x2, y2))
+    except Exception: pass
+
+
 def _review_run(cfg, d, max_items, current_only):
-    """The review itself (runs in its own thread so the chat does not time out while the user clicks)."""
+    """Sheet-by-sheet review: per sheet one summary box (suggest), then issue OPCs marked red and their partners
+    marked green on the other sheets (point), then accept / skip. Accepted fixes -> one dry-run plan."""
     FORCED.clear()
     sheets, off, dup, notes = _scan_all(cfg, ask=False, current_only=current_only)
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
-    low = [p for p in pairs if p["conf"] == "Low" and same_path(p["x"]["doc"], d.FullName)][:max_items]
-    if not low:
-        return {"plan": "No Low-confidence pairs to review. Run opc_connect for the plan or opc_verify for the report."}
-    w_ = len(str(cfg.get("number_format", "02")))
-    scope = cfg.get("pair_scope", "sheet_pair")
-    key = lambda a, b: (a, b) if scope == "sheet_pair" else "ALL"
-    taken = {}                                 # numbers already used or planned, per scope - for the number shown
-    for P_ in pairs:
-        k = key(P_["a"], P_["b"])
-        for o in (P_["x"], P_["y"]):
-            if _num_ok(o["connector"]): taken.setdefault(k, set()).add(int(o["connector"]))
-    for q in props:
-        if q["what"] == "connector" and q["conf"] in ("High", "Medium") and _num_ok(q["new"]):
-            o = next((P_ for P_ in pairs if q["handle"] in (P_["x"]["handle"], P_["y"]["handle"])), None)
-            if o: taken.setdefault(key(o["a"], o["b"]), set()).add(int(q["new"]))
-    accepted, writes, skipped, shown = [], [], 0, 0
+    allo = {o["handle"]: o for S in sheets.values() for o in S["opcs"]}
+    partner = {}
+    for p in pairs:
+        partner[p["x"]["handle"]] = p["y"]; partner[p["y"]["handle"]] = p["x"]
+    flow = _flow_order(sheets, pairs)
+    names = sorted(s for s in sheets if sheets[s]["opcs"])
     try: d.ActiveLayout = d.Layouts.Item("Model")
     except Exception: pass
-    for i, p in enumerate(low, 1):
-        x, y = p["x"], p["y"]
-        text, w = _suggest(p)
-        k = key(p["a"], p["b"]); t = taken.setdefault(k, set())
-        n = 1
-        while n in t: n += 1
-        num = str(n).zfill(w_)
-        for o in (x, y):
-            try: d.HandleToObject(o["handle"]).Highlight(True)
-            except Exception: pass
-        _zoom_to(d, [x["handle"]])
-        shown += 1
-        REVIEW["state"] = f"waiting for your answer on item {i} of {len(low)}"
-        msg = (f"OPC review {i} of {len(low)}\n\n"
-               f"{p['a']}  OPC {x['handle']} ({x['io']}):   [{x['target_raw'] or p['b']} | {x['connector'] or '--'}]  ->  [{x['target_raw'] or p['b']} | {num}]\n"
-               f"{p['b']}  OPC {y['handle']} ({y['io']}):   [{y['target_raw'] or p['a']} | {y['connector'] or '--'}]  ->  [{y['target_raw'] or p['a']} | {num}]\n"
-               f"Partner is highlighted at X {y['x']}, Y {y['y']}.\n\nSuggestion: {text}\n\n"
-               "Yes = accept" + (" and write the suggestion" if w else "") + "    No = skip    Cancel = stop\n"
-               "(numbers are final in the preview)")
-        ans = ctypes.windll.user32.MessageBoxW(0, msg, "AutoCAD-MCP - OPC review", 0x3 | 0x20 | 0x1000 | 0x40000)
-        for o in (x, y):
-            try: d.HandleToObject(o["handle"]).Highlight(False)
-            except Exception: pass
+    _marks_clear(d)
+    if flow:
+        txt = "\n".join(f"{f['series']}: now {', '.join(f['current'])}\n   suggested {', '.join(f['suggested'])} "
+                        f"({f['backward_links_now']} -> {f['backward_links_suggested']} lines flowing backwards)" for f in flow)
+        ctypes.windll.user32.MessageBoxW(0, "Sheet order and flow - suggestion only, no sheet is renumbered:\n\n" + txt,
+                                         "AutoCAD-MCP - OPC review", 0x40 | 0x1000 | 0x40000)
+    accepted_sheets, accepted, writes, skipped = [], [], [], []
+    for si, s in enumerate(names, 1):
+        S = sheets[s]
+        iss = [q for q in issues if q["drawing"] == s and q["severity"] in ("ERROR", "WARNING")]
+        fixes = [q for q in props if q["sheet"] == s and q["conf"] in ("High", "Medium")]
+        lows = [p for p in pairs if p["conf"] == "Low" and s in (p["a"], p["b"])]
+        if not iss and not fixes and not lows: continue
+        nin = len([o for o in S["opcs"] if o["io"] == "IN"]); nout = len([o for o in S["opcs"] if o["io"] == "OUT"])
+        lines = []
+        for q in iss[:14]:
+            lines.append(f"- {q['handle'] or '(sheet)'}: {q['issue'][:95]}")
+        if len(iss) > 14: lines.append(f"- ... {len(iss) - 14} more in the Excel report")
+        fx = [f"- {q['handle']}: [{q['display_old']}] -> [{q['display_new']}]" for q in fixes[:10]]
+        lw = []
+        for p in lows[:8]:
+            t, w = _suggest(p)
+            lw.append(f"- {p['x']['handle']} <-> {p['y']['handle']}: {t[:80]}")
+        msg = (f"Sheet {si} of {len(names)}:  {s}  (layout {S['layout']})   lines IN {nin} / OUT {nout}\n\n"
+               f"ISSUES ({len(iss)}):\n" + ("\n".join(lines) or "- none") +
+               f"\n\nSUGGESTED FIXES ({len(fixes)}):\n" + ("\n".join(fx) or "- none") +
+               (f"\n\nPAIRS NEEDING YOUR CONFIRMATION ({len(lows)}):\n" + "\n".join(lw) if lows else "") +
+               "\n\nYes = show them on the drawing   No = skip this sheet   Cancel = stop the review")
+        ans = ctypes.windll.user32.MessageBoxW(0, msg, f"AutoCAD-MCP - OPC review - {s}", 0x3 | 0x20 | 0x1000 | 0x40000)
         if ans == 2: break
-        if ans == 7: skipped += 1; continue
-        accepted.append(p); FORCED.add((x["handle"], y["handle"])); t.add(n)
-        writes += w
-    if not accepted:
+        if ans == 7: skipped.append(s); continue
+        # point: issues red, then partners green (temporary markers, removed after the review)
+        here = {q["handle"] for q in iss if q["handle"]} | {q["handle"] for q in fixes} | \
+               {p["x"]["handle"] if p["x"]["sheet"] == s else p["y"]["handle"] for p in lows}
+        ops = [allo[h] for h in here if h in allo]
+        win = S["windows"][0] if S.get("windows") else None
+        try:
+            _marks(d, ops, 1)                                       # red, numbered
+            _zoom_box(d, [(win[0], win[1]), (win[2], win[3])] if win else [(o["x"], o["y"]) for o in ops], 1.0)
+            ctypes.windll.user32.MessageBoxW(0, f"{s}: {len(ops)} OPC(s) with issues or fixes are circled in RED and numbered.\n\n"
+                                                "Look at them, then click OK to see their partners on the other sheets (GREEN).",
+                                             f"AutoCAD-MCP - OPC review - {s}", 0x40 | 0x1000 | 0x40000)
+            parts = [partner[o["handle"]] for o in ops if o["handle"] in partner]
+            if parts:
+                _marks(d, parts, 3)                                 # green
+                _zoom_box(d, [(o["x"], o["y"]) for o in parts + ops], 4.0)
+            ans = ctypes.windll.user32.MessageBoxW(
+                0, f"{s}: partners circled in GREEN ({len(parts)}), on: {', '.join(sorted({o['sheet'] for o in parts})) or '-'}.\n\n"
+                   f"Accept the {len(fixes)} suggested fix(es)" + (f" and the {len(lows)} pair(s) needing confirmation" if lows else "") +
+                   f" for {s}?\n\nYes = accept   No = skip this sheet   Cancel = stop the review",
+                f"AutoCAD-MCP - OPC review - {s}", 0x3 | 0x20 | 0x1000 | 0x40000)
+        finally:
+            _marks_clear(d)
+        if ans == 2: break
+        if ans == 7: skipped.append(s); continue
+        accepted_sheets.append(s)
+        for p in lows:
+            FORCED.add((p["x"]["handle"], p["y"]["handle"])); accepted.append(p)
+            writes += _suggest(p)[1]
+        for q in fixes:
+            if q.get("review_only"): q["accepted"] = True
+    _marks_clear(d)
+    if not accepted_sheets:
         FORCED.clear()
-        return {"reviewed": shown, "accepted": 0, "skipped": skipped, "plan": "Nothing accepted - no plan."}
+        return {"sheets_accepted": [], "sheets_skipped": skipped, "flow_order": flow, "plan": "Nothing accepted - no plan."}
+    acc_review_only = {q["handle"] for q in props if q.get("review_only") and q.get("accepted")}
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
-    mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium")]
+    mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium")
+            and (q["sheet"] in accepted_sheets or any(q["handle"] in (p["x"]["handle"], p["y"]["handle"]) for p in accepted))
+            and (not q.get("review_only") or q["handle"] in acc_review_only)]
     for o, val in writes:
         k2 = _desc_index(o)
         if k2 is None:
@@ -2287,18 +2417,19 @@ def _review_run(cfg, d, max_items, current_only):
     FORCED.clear()
     OPC_LAST.clear()
     return _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC review",
-                      {"reviewed": shown, "accepted": len(accepted), "skipped": skipped})
+                      {"sheets_accepted": accepted_sheets, "sheets_skipped": skipped, "flow_order": flow})
 
 
 @mcp.tool()
 @logged
 def opc_review(max_items: int = 80, current_only: bool = True) -> str:
-    """STARTS an on-screen walk-through of the Low-confidence OPC pairs (matched by position only) in the CONNECTED
-    drawing and returns at once. For each pair AutoCAD zooms to the OPC, highlights it and its partner, and a box
-    shows both ends as [drawing | number] before -> after plus the suggestion (line number traced along the pipe,
-    equipment at the pipe end, or partner by position): Yes = accept, No = skip, Cancel = stop. Accepted pairs and
-    descriptions go into ONE dry-run plan. When the user says they are done, call opc_review_status() for the
-    plan_id, then preview_and_approve(plan_id), then opc_verify(plan_id). Changes nothing itself."""
+    """STARTS the on-screen OPC review of the CONNECTED drawing, SHEET BY SHEET, and returns at once. First a box with
+    the suggested sheet order for the flow (suggestion only). Then per sheet: one summary box (lines IN / OUT, every
+    issue incl. wrong or missing drawing numbers and connector numbers, suggested fixes as [drawing | number] before
+    -> after, pairs needing confirmation) -> issue OPCs circled RED and numbered -> their partners on other sheets
+    circled GREEN -> accept / skip the sheet. Markers are temporary (layer MCP-REVIEW-TEMP, removed afterwards).
+    Accepted fixes go into ONE dry-run plan. When the user says done, call opc_review_status() for the plan_id,
+    then preview_and_approve(plan_id) (one Keep / Undo for everything), then opc_verify(plan_id)."""
     import threading
     if REVIEW.get("thread") and REVIEW["thread"].is_alive():
         return "A review is already running on screen. Finish it, then call opc_review_status()."
