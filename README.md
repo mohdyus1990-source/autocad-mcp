@@ -1,4 +1,4 @@
-# AutoCAD-MCP v1.3
+# AutoCAD-MCP v1.4
 
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
@@ -61,16 +61,18 @@ Keep / Undo and privacy gates. If a step is not possible with the tools, the AI 
 For full certainty, turn other local tools (e.g. Desktop Commander) off in your AI client while you
 work on drawings.
 
-## P&ID off-page connectors (OPC) — v1.3
+## P&ID off-page connectors (OPC) — v1.4
 
 Each OPC shows **referenced drawing | connector number**, e.g. `A-102 | 07` on A-101 and `A-101 | 07` on A-102.
 The connector number (right half) is written for confident pairs. A blank or wrong drawing number (left half) is written only when exactly one drawing fits the line trace (`apply_drawing_suggestions`, on by default; set it to `false` to only report it). Everything goes through dry run → preview → Keep / Undo. Never TO / FROM, never descriptions.
 
-- *"connect the OPCs"* → `opc_connect`: reads every open drawing (each layout = one drawing; number from the
+- *"connect the OPCs"* → `opc_connect`: reads the connected drawing (each layout = one drawing; number from the
   title block, or you pick it once on screen), counts lines leaving / entering each drawing from the OPC arrow,
   pairs each OPC with its partner (reciprocal reference + line number / existing number / description / pipe),
   and dry-runs numbers for the connected drawing. Existing valid numbers are kept; ambiguous, one-sided,
   duplicate and conflicting connectors are reported, not changed. The change log is saved first.
+- *"review the OPCs"* → `opc_review`: for every pair it could only match by position, AutoCAD zooms to the OPC, highlights it and its partner, and shows a suggestion (line number traced along the pipe, equipment at the pipe end, or partner by position): **Yes** accept / **No** skip / **Cancel** stop. Accepted ones go into one dry-run plan.
+- *"show me 3C332"* → `opc_show`: zooms to that OPC and highlights it (view only).
 - `preview_and_approve` → **Keep / Undo** on your screen.
 - *"verify / check the OPCs"* → `opc_verify`: every issue as ERROR / WARNING / INFORMATION (drawing, handle,
   location, referenced drawing, connector, line number, expected, actual, action) and a **PASS / PASS WITH
@@ -116,3 +118,5 @@ Read: layers, blocks, drawing info, entities in an area, layout QC (text height,
 ## License
 
 MIT © 2026 Mohd Yusuf
+
+Reports and the number ledger go to `_mcp_reports` beside the drawing — or, for drawings in ACC / BIM 360 / Autodesk Docs folders, to `%USERPROFILE%\mcp\autocad-mcp\_mcp_reports` so nothing syncs to the project.

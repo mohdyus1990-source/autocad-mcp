@@ -1,4 +1,4 @@
-# autocad_mcp.py - AutoCAD-MCP v1.3 (4 Dec 2026)
+# autocad_mcp.py - AutoCAD-MCP v1.4 (4 Dec 2026)
 # Created by Mohd Yusuf. MIT License.
 #
 # WHAT THIS IS: a human-approval gate, NOT a sandbox.
@@ -15,6 +15,9 @@
 #     in AutoCAD (MCPALLOW, valid 10 minutes), and the MCP tab's Pause button
 #     (MCPPAUSE) blocks every command except status. Claude has no command to
 #     allow a drawing or to un-pause.
+#   - v1.4: opc_review (on-screen walk-through of Low pairs with suggestions: line number traced along the
+#     pipe, equipment at the pipe end, partner by position; Yes/No/Cancel), opc_show(handle) zoom + highlight,
+#     current_only scanning (default), reports for ACC / cloud drawings kept in a local folder.
 #   - v1.3: OPC per spec - left half = referenced drawing, right half = connector number (only the right
 #     half is written; never TO/FROM, never descriptions). Matching by reciprocal reference, line number,
 #     existing number, description, pipe; confidence High/Medium/Low; Low, one-sided, duplicate and
@@ -47,7 +50,8 @@ Never use Desktop Commander, a shell, PowerShell, Python/LISP scripts, SendComma
 access to read or change a drawing - that bypasses the user's MCP Allow, dry run, Keep/Undo and
 privacy gates. If no AutoCAD-MCP tool can do a step, tell the user what is missing and stop; do not
 work around it.
-P&ID off-page connectors: opc_connect -> preview_and_approve -> opc_verify. For any request to verify,
+P&ID off-page connectors: opc_connect -> preview_and_approve -> opc_verify; opc_review walks the user through
+the unresolved (Low) pairs on screen; opc_show(handle) points to any OPC when you mention one. For any request to verify,
 check, validate, audit or inspect OPCs, RUN opc_verify (do not only describe the checks) and report
 every issue with its severity and the PASS / PASS WITH WARNINGS / FAIL result.
 Work in this order for ANY drafting job (markup or direct command):
@@ -269,7 +273,7 @@ def disconnect_drawing() -> str:
 def status() -> str:
     """READ-ONLY. AutoCAD version, active drawing, connected drawing, open plans, log file."""
     out = {"connected_drawing": SESSION.get("path"), "open_plans": len(PLANS), "log_file": LOG_FILE,
-           "app": "AutoCAD-MCP v1.3 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
+           "app": "AutoCAD-MCP v1.4 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
            "gate": "dry run -> Yes/No box -> backup -> apply", "session_hours": SESSION_HOURS}
     try:
         a = app()
@@ -1073,6 +1077,12 @@ OPC_DEFAULTS = {
     "preserve_existing": True,
     "reuse_retired_numbers": False,
     "apply_drawing_suggestions": True,               # plan the left half when exactly one drawing fits (approval needed)
+    "equipment_regex": "\\b[A-Z]{1,4}-\\d{2,5}[A-Z]?\\b",     # tag at the far end of a pipe run, e.g. T-1050
+    "trace_gap": 1.0,                                # jump gaps up to this (valves, flanges) when following a pipe
+    "trace_tag_radius": 1.5,                         # a line-number text this close to the traced pipe counts
+    "trace_max_segments": 120,
+    "report_folder": "",                             # empty: beside the drawing (local folder for ACC / cloud paths)
+    "cloud_path_markers": ["\\ACCDocs\\", "\\BIM 360\\", "\\Autodesk Docs\\"],
 }
 OPC_LAST = {}
 
@@ -1357,14 +1367,14 @@ def _layout_sheets(d, cfg, notes, ask=True):
     return out
 
 
-ENDS_LISP = ('(defun mcp-lineends (out / f ss i ed p) (setq f (open out "w")) '
+ENDS_LISP = ('(defun mcp-lineends (out / f ss i ed p q pv ly) (setq f (open out "w")) '
              '(if (setq ss (ssget "_X" (list (cons -4 "<OR") (cons 0 "LINE") (cons 0 "LWPOLYLINE") (cons -4 "OR>") (cons 410 "Model")))) '
-             '(progn (setq i 0) (repeat (sslength ss) (setq ed (entget (ssname ss i))) '
-             '(if (= (cdr (assoc 0 ed)) "LINE") (progn (setq p (cdr (assoc 10 ed))) '
-             '(write-line (strcat "E|" (rtos (car p) 2 4) "|" (rtos (cadr p) 2 4) "|" (cdr (assoc 8 ed))) f) '
-             '(setq p (cdr (assoc 11 ed))) (write-line (strcat "E|" (rtos (car p) 2 4) "|" (rtos (cadr p) 2 4) "|" (cdr (assoc 8 ed))) f)) '
-             '(progn (setq p (cdr (assoc 10 ed))) (write-line (strcat "E|" (rtos (car p) 2 4) "|" (rtos (cadr p) 2 4) "|" (cdr (assoc 8 ed))) f) '
-             '(setq p (cdr (assoc 10 (reverse ed)))) (write-line (strcat "E|" (rtos (car p) 2 4) "|" (rtos (cadr p) 2 4) "|" (cdr (assoc 8 ed))) f))) '
+             '(progn (setq i 0) (repeat (sslength ss) (setq ed (entget (ssname ss i)) ly (cdr (assoc 8 ed))) '
+             '(if (= (cdr (assoc 0 ed)) "LINE") (progn (setq p (cdr (assoc 10 ed)) q (cdr (assoc 11 ed))) '
+             '(write-line (strcat "S|" (rtos (car p) 2 4) "|" (rtos (cadr p) 2 4) "|" (rtos (car q) 2 4) "|" (rtos (cadr q) 2 4) "|" ly) f)) '
+             '(progn (setq pv nil) (foreach g ed (if (= (car g) 10) (progn '
+             '(if pv (write-line (strcat "S|" (rtos (car pv) 2 4) "|" (rtos (cadr pv) 2 4) "|" (rtos (cadr g) 2 4) "|" (rtos (caddr g) 2 4) "|" ly) f)) '
+             '(setq pv (cdr g))))))) '
              '(setq i (1+ i))))) '
              '(if (setq ss (ssget "_X" (list (cons -4 "<OR") (cons 0 "TEXT") (cons 0 "MTEXT") (cons -4 "OR>") (cons 410 "Model")))) '
              '(progn (setq i 0) (repeat (sslength ss) (setq ed (entget (ssname ss i)) p (cdr (assoc 10 ed))) '
@@ -1373,8 +1383,8 @@ ENDS_LISP = ('(defun mcp-lineends (out / f ss i ed p) (setq f (open out "w")) '
 
 
 def _line_ends(d):
-    """Read-only LISP export: every model-space LINE / LWPOLYLINE end (with layer) and every TEXT / MTEXT
-    (for line numbers). -> (grid of ends, grid of texts) or None."""
+    """Read-only LISP export of model-space pipe geometry (LINE / LWPOLYLINE segments, with layer) and every
+    TEXT / MTEXT. -> {"ends": grid of segment ends, "texts": grid, "segs": [(x1,y1,x2,y2,layer)]} or None."""
     out = os.path.join(tempfile.gettempdir(), f"mcp_ends_{os.getpid()}.txt").replace("\\", "/")
     try: os.remove(out)
     except OSError: pass
@@ -1383,24 +1393,30 @@ def _line_ends(d):
     except Exception:
         return None
     last = -1
-    for _ in range(240):
+    for _ in range(360):
         time.sleep(0.25)
         if os.path.exists(out):
             sz = os.path.getsize(out)
             if sz == last and sz > 0: break
             last = sz
-    ends, texts = {}, {}
+    ends, texts, segs = {}, {}, []
     try:
         for ln in open(out, encoding="utf-8", errors="replace"):
-            parts = ln.rstrip("\n").split("|", 3)
-            if len(parts) < 4: continue
-            try: x, y = float(parts[1]), float(parts[2])
-            except ValueError: continue
-            if parts[0] == "E": ends.setdefault((round(x), round(y)), []).append((x, y, parts[3]))
-            elif parts[0] == "T": texts.setdefault((round(x / 5), round(y / 5)), []).append((x, y, parts[3]))
+            parts = ln.rstrip("\n").split("|")
+            if parts[0] == "S" and len(parts) >= 6:
+                try: x1, y1, x2, y2 = (float(v) for v in parts[1:5])
+                except ValueError: continue
+                lay = "|".join(parts[5:])
+                k = len(segs); segs.append((x1, y1, x2, y2, lay))
+                ends.setdefault((round(x1), round(y1)), []).append((x1, y1, lay, k))
+                ends.setdefault((round(x2), round(y2)), []).append((x2, y2, lay, k))
+            elif parts[0] == "T" and len(parts) >= 4:
+                try: x, y = float(parts[1]), float(parts[2])
+                except ValueError: continue
+                texts.setdefault((round(x / 5), round(y / 5)), []).append((x, y, "|".join(parts[3:])))
     except OSError:
         return None
-    return ends, texts
+    return {"ends": ends, "texts": texts, "segs": segs}
 
 
 def _touches(grid, x, y, tol):
@@ -1408,9 +1424,75 @@ def _touches(grid, x, y, tol):
     gx, gy = round(x), round(y)
     for i in (-1, 0, 1):
         for j in (-1, 0, 1):
-            for px, py, lay in grid.get((gx + i, gy + j), ()):
+            for px, py, lay, k in grid.get((gx + i, gy + j), ()):
                 if abs(px - x) <= tol and abs(py - y) <= tol: return lay
     return None
+
+
+def _ends_near(grid, x, y, tol):
+    gx, gy = round(x), round(y)
+    r = int(tol) + 1
+    out = []
+    for i in range(-r, r + 1):
+        for j in range(-r, r + 1):
+            for px, py, lay, k in grid.get((gx + i, gy + j), ()):
+                dd = math.hypot(px - x, py - y)
+                if dd <= tol: out.append((dd, k, px, py))
+    return sorted(out)
+
+
+def _seg_dist(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _texts_along(texts, seg, radius):
+    x1, y1, x2, y2 = seg[:4]
+    out = []
+    for gx in range(int(min(x1, x2) // 5) - 1, int(max(x1, x2) // 5) + 2):
+        for gy in range(int(min(y1, y2) // 5) - 1, int(max(y1, y2) // 5) + 2):
+            for tx, ty, t in texts.get((gx, gy), ()):
+                if _seg_dist(tx, ty, x1, y1, x2, y2) <= radius: out.append((tx, ty, t))
+    return out
+
+
+def _trace(geo, start, stop_pts, cfg, scale, rx, erx):
+    """Follow the pipe from an OPC end through connected segments (jumping small gaps such as valves)
+    and return the nearest line-number tag on that run and an equipment tag at the far end."""
+    tol, gap = 0.05 * scale, cfg.get("trace_gap", 1.0) * scale
+    rad = cfg.get("trace_tag_radius", 1.5) * scale
+    segs, ends, texts = geo["segs"], geo["ends"], geo["texts"]
+    first = [k for dd, k, px, py in _ends_near(ends, start[0], start[1], tol)]
+    seen, queue, line_no, equip, dead = set(first), [(k, start) for k in first], "", "", []
+    clean = lambda t: re.sub(r"\\[A-Za-z][^;]*;|[{}]", "", t).upper()
+    steps = 0
+    while queue and steps < cfg.get("trace_max_segments", 120):
+        k, came = queue.pop(0); steps += 1
+        x1, y1, x2, y2, lay = segs[k]
+        if not line_no:
+            for tx, ty, t in sorted(_texts_along(texts, segs[k], rad), key=lambda q: math.hypot(q[0] - start[0], q[1] - start[1])):
+                m = rx.search(clean(t))
+                if m: line_no = m.group(0); break
+        far = (x2, y2) if math.hypot(x1 - came[0], y1 - came[1]) <= math.hypot(x2 - came[0], y2 - came[1]) else (x1, y1)
+        if any(math.hypot(far[0] - a, far[1] - b) <= 4 * tol for a, b in stop_pts): continue   # reached another OPC
+        nxt = [(dd, kk) for dd, kk, px, py in _ends_near(ends, far[0], far[1], tol) if kk not in seen]
+        if not nxt:
+            nxt = [(dd, kk) for dd, kk, px, py in _ends_near(ends, far[0], far[1], gap) if kk not in seen][:1]
+        if not nxt: dead.append(far)
+        for dd, kk in nxt:
+            seen.add(kk); queue.append((kk, far))
+    for fx, fy in dead:
+        best = None
+        for gx in range(int(fx // 5) - 1, int(fx // 5) + 2):
+            for gy in range(int(fy // 5) - 1, int(fy // 5) + 2):
+                for tx, ty, t in texts.get((gx, gy), ()):
+                    dd = math.hypot(tx - fx, ty - fy)
+                    m = erx.search(clean(t))
+                    if m and dd <= 4 * scale and (best is None or dd < best[0]): best = (dd, m.group(0))
+        if best: equip = best[1]; break
+    return _norm_line(line_no), equip
 
 
 def _line_no_near(texts, x, y, radius, rx):
@@ -1487,25 +1569,37 @@ def _scan_doc(d, cfg, ask, notes, is_active):
         tl = o.get("len", cfg.get("opc_length", 1.6)) * o["scale"]
         tip = (o["x"] + o["ax"] * tl, o["y"] + o["ay"] * tl)
         o["line_no"] = _norm_line(o.get("line_attr")) or _norm_line(next((m.group(0) for m in [rx.search(" ".join(o["desc_lines"]).upper())] if m), ""))
+        o["tip"] = tip
         if ex is not None:
-            ends, texts = ex
+            ends, texts = ex["ends"], ex["texts"]
             tol = 0.05 * o["scale"]
-            lay_ = _touches(ends, o["x"], o["y"], tol) or _touches(ends, tip[0], tip[1], tol)
-            o["line"] = lay_ is not None
-            o["service"] = lay_ or ""
+            l1, l2 = _touches(ends, o["x"], o["y"], tol), _touches(ends, tip[0], tip[1], tol)
+            o["line"] = (l1 or l2) is not None
+            o["service"] = l1 or l2 or ""
+            o["pipe_end"] = (o["x"], o["y"]) if l1 else (tip if l2 else None)
             if not o["line_no"]:
                 o["line_no"] = _norm_line(_line_no_near(texts, (o["x"] + tip[0]) / 2, (o["y"] + tip[1]) / 2,
                                                         cfg.get("line_number_radius", 3.0) * o["scale"], rx))
         S["opcs"].append(o)
+    if ex is not None:                       # follow each pipe run for a line number / equipment at the far end
+        erx = re.compile(cfg.get("equipment_regex") or r"$^")
+        allo = [q for S_ in sheets for q in S_["opcs"]]
+        stops = [p for q in allo for p in ((q["x"], q["y"]), q["tip"])]
+        for q in allo:
+            q["trace_line"], q["trace_equip"] = "", ""
+            if q.get("pipe_end"):
+                own = {(q["x"], q["y"]), q["tip"]}
+                q["trace_line"], q["trace_equip"] = _trace(ex, q["pipe_end"], [p for p in stops if p not in own],
+                                                           cfg, q["scale"], rx, erx)
     return sheets + ([{"sheet": None, "doc": d.FullName, "off": off}] if off else [])
 
 
-def _scan_all(cfg, ask=True):
-    """Every open drawing. The connected (active) drawing is read in full; others as far as COM allows."""
+def _scan_all(cfg, ask=True, current_only=True):
+    """The connected drawing (each layout = one drawing); with current_only=False also the other open drawings."""
     a, d0 = app(), doc()
     notes, sheets, off, dup = [], {}, [], []
-    docs = [d0] + [a.Documents.Item(i) for i in range(a.Documents.Count)
-                   if not same_path(a.Documents.Item(i).FullName, d0.FullName)]
+    docs = [d0] + ([] if current_only else [a.Documents.Item(i) for i in range(a.Documents.Count)
+                                            if not same_path(a.Documents.Item(i).FullName, d0.FullName)])
     for d in docs:
         for S in _scan_doc(d, cfg, ask, notes, d is d0):
             if S.get("sheet") is None:
@@ -1533,11 +1627,21 @@ def _evidence(x, y):
     if x["line_no"] and x["line_no"] == y["line_no"]: score += 4; why.append("same line number")
     if _num_ok(x["connector"]) and x["connector"].lstrip("0") == y["connector"].lstrip("0"):
         score += 3; why.append("same existing connector number")
+    if not (x["line_no"] and y["line_no"]):
+        lx, ly = x["line_no"] or x.get("trace_line"), y["line_no"] or y.get("trace_line")
+        if lx and ly and lx == ly: score += 3; why.append("line number traced along the pipe")
+    if x.get("trace_equip") and x.get("trace_equip") == y.get("trace_equip"):
+        score += 1.5; why.append(f"same equipment at the pipe end ({x['trace_equip']})")
+    if (x["handle"], y["handle"]) in FORCED or (y["handle"], x["handle"]) in FORCED:
+        score += 10; why.append("accepted by you in the review")
     r = _ratio(x["core"], y["core"])
     if r >= 0.85: score += 2 * r; why.append(f"description match {r:.0%}")
     elif r >= 0.6: score += r; why.append(f"partial description match {r:.0%}")
     if x.get("service") and x.get("service") == y.get("service"): score += 0.3; why.append("same pipe layer")
     return score, why
+
+
+FORCED = set()      # (handle, handle) pairs the user accepted in opc_review
 
 
 def _match_stream(la, lb):
@@ -1553,8 +1657,8 @@ def _match_stream(la, lb):
         if id(x) in used or id(y) in used: continue
         rivals = [c for c in cand if c[0] >= sc - 0.25 and (c[2] is x) != (c[3] is y)
                   and id(c[2]) not in used and id(c[3]) not in used]
-        strong = any(w.startswith(("same line number", "same existing", "description match")) for w in why)
-        partial = any(w.startswith("partial description") for w in why)
+        strong = any(w.startswith(("same line number", "same existing", "description match", "accepted by you")) for w in why)
+        partial = any(w.startswith(("partial description", "line number traced", "same equipment")) for w in why)
         unique = len(la) == 1 and len(lb) == 1
         if unique: why = why + ["only connection in this direction between the two drawings"]
         conf = "High" if (strong and not rivals) or unique else ("Medium" if partial and not rivals else "Low")
@@ -1575,8 +1679,18 @@ def _iss(issues, sev, o, issue, expected, actual, action, sheet=None):
                    "actual": actual, "action": action})
 
 
+def _report_dir(d):
+    """_mcp_reports beside the drawing; for ACC / cloud-synced project folders a local folder instead."""
+    cfg = opc_config()
+    if cfg.get("report_folder"):
+        return os.path.join(cfg["report_folder"], os.path.splitext(d.Name)[0])
+    if any(m.lower() in d.FullName.lower() for m in cfg.get("cloud_path_markers", [])):
+        return os.path.join(HERE, "_mcp_reports", os.path.splitext(d.Name)[0])
+    return os.path.join(os.path.dirname(d.FullName), "_mcp_reports")
+
+
 def _ledger_path(d):
-    return os.path.join(os.path.dirname(d.FullName), "_mcp_reports", "opc_numbers_ledger.json")
+    return os.path.join(_report_dir(d), "opc_numbers_ledger.json")
 
 
 def _ledger(d):
@@ -1843,7 +1957,8 @@ def _issue_lines(issues, limit=400):
 
 def _ask_save_path(d, default_name):
     """Save As window on screen. Returns the chosen path, or None if cancelled."""
-    folder = os.path.dirname(d.FullName)
+    folder = _report_dir(d)
+    os.makedirs(folder, exist_ok=True)
     try:
         hwnd = int(app().HWND)
     except Exception:
@@ -1935,21 +2050,25 @@ def _write_report(path, title, sheets, off, pairs, issues, props, qc, result):
 
 
 def _report_path(d, kind):
-    return os.path.join(os.path.dirname(d.FullName), "_mcp_reports",
-                        f"{os.path.splitext(d.Name)[0]}_OPC_{kind}_{datetime.datetime.now():%Y-%m-%d_%H%M%S}.xlsx")
+    return os.path.join(_report_dir(d), f"{os.path.splitext(d.Name)[0]}_OPC_{kind}_{datetime.datetime.now():%Y-%m-%d_%H%M%S}.xlsx")
 
 
-def _verify(cfg, plan_props=None, before=None):
+def _verify(cfg, plan_props=None, before=None, current_only=True):
     """Level 5 checks on a fresh scan. -> (sheets, off, pairs, issues, props, qc, result)."""
     d = doc()
-    sheets, off, dup, notes = _scan_all(cfg, ask=False)
+    sheets, off, dup, notes = _scan_all(cfg, ask=False, current_only=current_only)
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
     for n in notes:
         _iss(issues, "INFORMATION", None, n, "", "", "See note.")
     qc = []
     allops = {o["handle"]: o for S in sheets.values() for o in S["opcs"]}
     if plan_props:
-        val = lambda q: allops.get(q["handle"], {}).get("connector" if q["what"] == "connector" else "target_raw")
+        def val(q):
+            o = allops.get(q["handle"], {})
+            if q["what"] == "description":
+                dl = o.get("desc_lines", [])
+                return dl[q["index"]] if q["index"] < len(dl) else None
+            return o.get("connector" if q["what"] == "connector" else "target_raw")
         miss = [f"{q['handle']}: {val(q)!r}, planned {q['new']!r}" for q in plan_props if (val(q) or "").strip() != q["new"]]
         for m in miss[:50]:
             _iss(issues, "ERROR", allops.get(m.split(":")[0]), "planned change is not in the drawing", m.split("planned ")[-1],
@@ -1958,9 +2077,13 @@ def _verify(cfg, plan_props=None, before=None):
                    f"{len(plan_props)} checked" if not miss else "; ".join(miss[:10])))
     if before:
         planned_dwg = {q["handle"] for q in (plan_props or []) if q["what"] == "sheet"}
+        planned_desc = {(q["handle"], q["index"]) for q in (plan_props or []) if q["what"] == "description"}
+        def desc_changed(h, b):
+            now_, old = allops[h]["desc_lines"], b["desc_lines"]
+            return any((now_[i] if i < len(now_) else None) != (old[i] if i < len(old) else None)
+                       for i in range(max(len(now_), len(old))) if (h, i) not in planned_desc)
         changed = [h for h, b in before.items() if h in allops and
-                   (allops[h]["desc_lines"] != b["desc_lines"] or
-                    (allops[h]["target_raw"] != b["target_raw"] and h not in planned_dwg))]
+                   (desc_changed(h, b) or (allops[h]["target_raw"] != b["target_raw"] and h not in planned_dwg))]
         for h in changed:
             _iss(issues, "ERROR", allops[h], "description or referenced drawing changed during the job", "unchanged",
                  "changed", "Check the OPC - only connector numbers may be written.")
@@ -2003,66 +2126,185 @@ def _summary(sheets, off, pairs, issues, props, result, extra=None):
 
 
 # ---------------- tools ----------------
+def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None):
+    """Shared Level 3: save the change log, then dry_run_steps for `mine` (changes in the connected drawing)."""
+    before = {o["handle"]: {"desc_lines": list(o["desc_lines"]), "target_raw": o["target_raw"], "sheet": s}
+              for s, S in sheets.items() if same_path(S.get("doc", ""), d.FullName) for o in S["opcs"]}
+    logp = _report_path(d, "Plan")
+    _write_report(logp, d.Name, sheets, off, pairs, issues, mine,
+                  [("Planned changes saved before any edit", "INFO", f"{len(mine)} changes")], _result(issues))
+    OPC_LAST.update(doc=d.FullName, props=mine, before=before, time=time.time(), plan=None)
+    rep = _summary(sheets, off, pairs, issues, mine, _result(issues),
+                   dict({"planned_changes": [f"{q['sheet']} {q['handle']}: [{q['display_old']}] -> [{q['display_new']}] | "
+                                             f"{q['what']} | line {q['line_no'] or '-'} | {q['conf']} | {_hide(q['reason'])}"
+                                             for q in mine[:200]], "change_log_saved": logp}, **(extra or {})))
+    if not mine:
+        rep["plan"] = "Nothing to change in this drawing. Run opc_verify() for the verification report."
+        return rep
+    if len(mine) <= MAX_STEPS:
+        steps = [{"type": "set_attribute", "handles": [q["handle"]], "tag": q["tag"], "index": q["index"], "text": q["new"]}
+                 for q in mine]
+    else:
+        grp = {}
+        for q in mine: grp.setdefault((q["tag"], q["index"], q["new"]), []).append(q["handle"])
+        steps = [{"type": "set_attribute", "handles": h, "tag": t, "index": i, "text": v} for (t, i, v), h in grp.items()]
+    n = {w: len([q for q in mine if q["what"] == w]) for w in ("connector", "sheet", "description")}
+    strategy = (f"{title} in {d.Name}: {n['connector']} connector numbers (right half), {n['sheet']} referenced drawing "
+                f"numbers (left half, only where exactly one drawing fits the trace), {n['description']} description lines "
+                "(only the suggestions you accepted; never TO/FROM).")
+    assumptions = ("IN/OUT from the arrow; pairs need a reciprocal drawing reference plus line number (on the OPC, near it "
+                   "or traced along the pipe), existing number, description, equipment at the pipe end, or your acceptance "
+                   "in the review. Low-confidence, one-sided, duplicate and conflicting connectors are only reported. Scope: "
+                   f"{cfg.get('pair_scope', 'sheet_pair')}; format {cfg.get('number_format', '02')}; existing valid numbers kept.")
+    plan = dry_run_steps(strategy, assumptions, steps)
+    try: OPC_LAST["plan"] = json.loads(plan).get("plan_id")
+    except Exception: pass
+    rep["plan"] = plan
+    return rep
+
+
 @mcp.tool()
 @logged
-def opc_connect() -> str:
-    """P&ID off-page connectors - Levels 1-3 (study, match, dry run). Reads every open drawing (the
-    connected one in full: each layout = one drawing), works out lines leaving / entering each drawing,
-    matches each OPC with its partner on the referenced drawing (reciprocal reference, line number,
-    description, pipe), and plans connector numbers for the CONNECTED drawing only: same number at both
-    ends, existing valid numbers kept, ambiguous / one-sided / duplicate / conflicting ones flagged and
-    NOT changed. Only the right half (connector number) is ever written; never TO/FROM, never descriptions.
-    Writes the planned-change log to _mcp_reports first. Changes nothing in the drawing.
-    Then preview_and_approve(plan_id), then opc_verify(plan_id)."""
+def opc_connect(current_only: bool = True) -> str:
+    """P&ID off-page connectors - Levels 1-3 (study, match, dry run) for the CONNECTED drawing (each layout = one
+    drawing; current_only=False also reads the other open drawings). Works out lines leaving / entering each
+    drawing, follows each pipe for its line number, matches each OPC with its partner (reciprocal reference, line
+    number, existing number, description, equipment, pipe) and plans connector numbers (same number at both ends,
+    existing valid numbers kept) plus the left-half drawing number where exactly one drawing fits. Ambiguous,
+    one-sided, duplicate and conflicting connectors are flagged, NOT changed - use opc_review for those.
+    Never TO/FROM. Saves the change log first. Changes nothing. Then preview_and_approve(plan_id), then opc_verify(plan_id)."""
     cfg = opc_config()
     d = doc()
-    sheets, off, dup, notes = _scan_all(cfg, ask=True)
+    FORCED.clear()
+    sheets, off, dup, notes = _scan_all(cfg, ask=True, current_only=current_only)
     if not sheets:
         return "No drawing number found on any sheet. Nothing planned. " + "; ".join(notes)
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
     for n in notes:
         _iss(issues, "INFORMATION", None, n, "", "", "See note.")
     mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium")]
-    other = [q for q in props if not same_path(q["doc"], d.FullName)]
-    before = {o["handle"]: {"desc_lines": list(o["desc_lines"]), "target_raw": o["target_raw"], "sheet": s}
-              for s, S in sheets.items() if same_path(S.get("doc", ""), d.FullName) for o in S["opcs"]}
-    logp = _report_path(d, "Plan")
-    _write_report(logp, d.Name, sheets, off, pairs, issues, mine,
-                  [("Planned changes saved before any edit", "INFO", f"{len(mine)} connector numbers")], _result(issues))
     OPC_LAST.clear()
-    OPC_LAST.update(doc=d.FullName, props=mine, before=before, time=time.time(), plan=None)
-    rep = _summary(sheets, off, pairs, issues, mine, _result(issues),
-                   {"planned_changes": [f"{q['sheet']} {q['handle']}: [{q['display_old']}] -> [{q['display_new']}] | line "
-                                        f"{q['line_no'] or '-'} | {q['conf']} | {_hide(q['reason'])}" for q in mine[:150]],
-                    "changes_on_other_open_drawings": f"{len(other)} - connect to each of those drawings and run opc_connect there",
-                    "change_log_saved": logp})
-    if not mine:
-        rep["plan"] = "Nothing to change in this drawing. Run opc_verify() for the verification report."
-        return json.dumps(rep, indent=1)
-    if len(mine) <= MAX_STEPS:
-        steps = [{"type": "set_attribute", "handles": [q["handle"]], "tag": q["tag"], "index": 0, "text": q["new"]} for q in mine]
-    else:
-        grp = {}
-        for q in mine: grp.setdefault((q["tag"], q["new"]), []).append(q["handle"])
-        steps = [{"type": "set_attribute", "handles": h, "tag": t, "index": 0, "text": v} for (t, v), h in grp.items()]
-    nsh = len([q for q in mine if q["what"] == "sheet"])
-    strategy = (f"OPCs in {d.Name}: write {len(mine) - nsh} connector numbers (right half) so both ends of each line carry "
-                f"the same number" + (f", and {nsh} referenced drawing numbers (left half) worked out from the line trace "
-                                      f"where exactly one drawing fits" if nsh else "") + ". Descriptions are not touched.")
-    assumptions = ("IN/OUT from the arrow; pairs need a reciprocal drawing reference plus line number, existing number, "
-                   "description or a single candidate (High/Medium confidence). Low-confidence, one-sided, duplicate and "
-                   f"conflicting connectors are only reported. Scope: {cfg.get('pair_scope', 'sheet_pair')}; format "
-                   f"{cfg.get('number_format', '02')}; existing valid numbers kept; retired numbers not reused.")
-    plan = dry_run_steps(strategy, assumptions, steps)
-    try: OPC_LAST["plan"] = json.loads(plan).get("plan_id")
-    except Exception: pass
-    rep["plan"] = plan
+    rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC connector numbers",
+                     {"next": "opc_review() walks you through the Low / unresolved OPCs on screen with suggestions"})
+    return json.dumps(rep, indent=1)
+
+
+def _suggest(p):
+    """Suggestion for a Low-confidence pair -> (text, [(opc, value) description writes])."""
+    x, y = p["x"], p["y"]
+    lx, ly = x["line_no"] or x.get("trace_line", ""), y["line_no"] or y.get("trace_line", "")
+    writes, bits = [], []
+    if lx and not ly: writes.append((y, lx)); bits.append(f"line {lx} found at {p['a']} {x['handle']} - add it to {p['b']} {y['handle']}")
+    elif ly and not lx: writes.append((x, ly)); bits.append(f"line {ly} found at {p['b']} {y['handle']} - add it to {p['a']} {x['handle']}")
+    eq = x.get("trace_equip") or y.get("trace_equip")
+    if eq and not writes:
+        for o in (x, y):
+            if not o["core"]: writes.append((o, eq))
+        if writes: bits.append(f"pipe runs to {eq} - use it as the description")
+    if not bits:
+        bits.append("no line number or equipment found - partner chosen by position (" + "; ".join(p["why"]) + ")")
+    return "; ".join(bits), writes
+
+
+def _desc_index(o):
+    for i, l in enumerate(o["desc_lines"]):
+        if not l.strip(): return i
+    return None
+
+
+@mcp.tool()
+@logged
+def opc_review(max_items: int = 80, current_only: bool = True) -> str:
+    """On-screen walk-through of the Low-confidence OPC pairs (matched by position only) in the CONNECTED drawing.
+    For each one AutoCAD zooms to the OPC, highlights it and its proposed partner, and a box shows the suggestion
+    (line number traced along the pipe, equipment at the pipe end, or partner by position): Yes = accept,
+    No = skip, Cancel = stop. Accepted pairs are numbered and accepted descriptions written (never TO/FROM) in ONE
+    dry-run plan. Changes nothing itself. Then preview_and_approve(plan_id), then opc_verify(plan_id)."""
+    cfg = opc_config()
+    d = doc()
+    FORCED.clear()
+    sheets, off, dup, notes = _scan_all(cfg, ask=True, current_only=current_only)
+    pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
+    low = [p for p in pairs if p["conf"] == "Low" and same_path(p["x"]["doc"], d.FullName)][:max_items]
+    if not low:
+        return "No Low-confidence pairs to review. Run opc_connect for the plan or opc_verify for the report."
+    accepted, writes, skipped, shown = [], [], 0, 0
+    try:
+        d.ActiveLayout = d.Layouts.Item("Model")
+    except Exception:
+        pass
+    for i, p in enumerate(low, 1):
+        x, y = p["x"], p["y"]
+        text, w = _suggest(p)
+        for o in (x, y):
+            try: d.HandleToObject(o["handle"]).Highlight(True)
+            except Exception: pass
+        _zoom_to(d, [x["handle"]])
+        shown += 1
+        msg = (f"OPC review {i} of {len(low)}\n\n{p['a']}  OPC {x['handle']}  ({x['io']})  <->  {p['b']}  OPC {y['handle']}  ({y['io']})\n"
+               f"Partner is highlighted at X {y['x']}, Y {y['y']}.\n\nSuggestion: {text}\n\n"
+               "Yes = accept this pair" + (" and write the suggestion" if w else "") + "\nNo = skip\nCancel = stop the review")
+        ans = ctypes.windll.user32.MessageBoxW(0, msg, "AutoCAD-MCP - OPC review", 0x3 | 0x20 | 0x1000 | 0x40000)
+        for o in (x, y):
+            try: d.HandleToObject(o["handle"]).Highlight(False)
+            except Exception: pass
+        if ans == 2: break                       # Cancel
+        if ans == 7: skipped += 1; continue      # No
+        accepted.append(p); FORCED.add((x["handle"], y["handle"]))
+        writes += w
+    if not accepted:
+        FORCED.clear()
+        return json.dumps({"reviewed": shown, "accepted": 0, "skipped": skipped, "plan": "Nothing accepted - no plan."})
+    # rebuild the analysis with the accepted pairs, then add the accepted description lines
+    pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
+    mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium")]
+    for o, val in writes:
+        k = _desc_index(o)
+        if k is None:
+            _iss(issues, "WARNING", o, "no empty DESCRIPTION line for the accepted suggestion", val, "all lines used",
+                 "Type it in yourself."); continue
+        mine.append({"sheet": o["sheet"], "doc": o["doc"], "handle": o["handle"], "tag": cfg["description_tag"].upper(),
+                     "index": k, "what": "description", "old": o["desc_lines"][k], "new": val, "referenced": o["target_raw"],
+                     "line_no": o["line_no"], "conf": "High", "reason": "accepted by you in the review",
+                     "display_old": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}",
+                     "display_new": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}  (description line {k + 1}: {val})"})
+    FORCED.clear()
+    OPC_LAST.clear()
+    rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC review",
+                     {"reviewed": shown, "accepted": len(accepted), "skipped": skipped})
     return json.dumps(rep, indent=1)
 
 
 @mcp.tool()
 @logged
-def opc_verify(plan_id: str = "", save_as: bool = False) -> str:
+def opc_show(handle: str) -> str:
+    """Points to one OPC: switches to Model, zooms to it and highlights it (view only - nothing in the drawing
+    changes). Give the handle from any OPC report, e.g. '3C332'. Says which drawing it is on and its partner
+    from the last opc_connect / opc_verify, if known."""
+    d = doc()
+    try:
+        e = d.HandleToObject(handle.strip().upper())
+    except Exception:
+        return f"No object with handle {handle} in this drawing."
+    try:
+        d.ActiveLayout = d.Layouts.Item("Model")
+    except Exception:
+        pass
+    _zoom_to(d, [e.Handle])
+    try: e.Highlight(True)
+    except Exception: pass
+    info = {"handle": e.Handle, "type": e.ObjectName, "shown": "zoomed and highlighted in Model"}
+    if e.ObjectName == "AcDbBlockReference":
+        cfg = opc_config()
+        o = _opc_record(e, cfg)
+        info.update(x=o["x"], y=o["y"], left_half=o["target"], right_half=o["connector"],
+                    description="[hidden]" if private() else " / ".join(l for l in o["desc_lines"] if l.strip()))
+    return json.dumps(info)
+
+
+@mcp.tool()
+@logged
+def opc_verify(plan_id: str = "", save_as: bool = False, current_only: bool = True) -> str:
     """Level 5 / any 'verify, check, validate, audit, inspect OPC' request: RUNS the verification on the
     open drawings (read-only). Checks referenced drawing number (left half), connector number (right half)
     on both ends, same line (line number / description / pipe), entering and leaving counts, duplicates,
@@ -2075,7 +2317,7 @@ def opc_verify(plan_id: str = "", save_as: bool = False) -> str:
     d = doc()
     use_plan = bool(plan_id and OPC_LAST.get("plan") == plan_id and plan_id in DONE_JOBS)
     sheets, off, pairs, issues, props, qc, result = _verify(
-        cfg, OPC_LAST.get("props") if use_plan else None, OPC_LAST.get("before") if use_plan else None)
+        cfg, OPC_LAST.get("props") if use_plan else None, OPC_LAST.get("before") if use_plan else None, current_only)
     # ledger: numbers ever used per scope (so retired numbers are not reused)
     led = _ledger(d)
     for p in pairs:

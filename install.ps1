@@ -1,4 +1,4 @@
-# install.ps1 - AutoCAD-MCP v1.1 installer for Windows
+# install.ps1 - AutoCAD-MCP v1.4 installer for Windows
 # Created by Mohd Yusuf. MIT License.
 #
 # Run in PowerShell (normal user, not admin):
@@ -8,7 +8,7 @@
 #   1. installs uv (a small Python manager) if it is missing - uv brings its own Python
 #   2. puts AutoCAD-MCP in  %USERPROFILE%\mcp\autocad-mcp
 #   3. makes a private Python (.venv) there with mcp==1.30.0, pywin32, pillow
-#   4. checks the server loads (16 commands)
+#   4. checks the server loads (21 commands)
 #   5. adds "autocad-mcp" to Claude Desktop's config (a backup copy is saved first)
 #   6. optional, asks first: AutoCAD trusts the folder and loads the MCP ribbon tab + commands
 # Run it again to update. uninstall.ps1 removes it.
@@ -23,7 +23,7 @@ function Step($n, $text) { Write-Host ""; Write-Host "[$n/6] $text" -ForegroundC
 function Ok($text)   { Write-Host "      OK  $text" -ForegroundColor Green }
 function Warn($text) { Write-Host "      !!  $text" -ForegroundColor Yellow }
 
-Write-Host "AutoCAD-MCP v1.1 installer - created by Mohd Yusuf" -ForegroundColor White
+Write-Host "AutoCAD-MCP v1.4 installer - created by Mohd Yusuf" -ForegroundColor White
 Write-Host "Folder: $Dest"
 
 # ---------------------------------------------------------------- 1. uv
@@ -67,17 +67,24 @@ Ok "AutoCAD-MCP.cuix (MCP ribbon tab) points to the commands"
 
 # ---------------------------------------------------------------- 3. python
 Step 3 "Private Python with the add-ons"
-& uv venv --allow-existing --python 3.12 (Join-Path $Dest ".venv")
-if ($LASTEXITCODE -ne 0) { throw "uv venv failed." }
+$running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$Dest\.venv\*" }
+if (Test-Path $Py) {
+    if ($running) { Write-Host "      The AutoCAD-MCP server is running (Claude is open) - the private Python is kept and only the add-ons are updated." -ForegroundColor Yellow }
+    Ok "private Python already there - kept"
+} else {
+    if ($running) { throw "Quit Claude Desktop first (tray icon - Quit), then run this installer again." }
+    & uv venv --python 3.12 (Join-Path $Dest ".venv")
+    if ($LASTEXITCODE -ne 0) { throw "uv venv failed. Quit Claude Desktop (tray icon - Quit) and run this installer again." }
+}
 & uv pip install --python $Py "mcp==1.30.0" pywin32 pillow openpyxl
-if ($LASTEXITCODE -ne 0) { throw "Installing the add-ons failed." }
+if ($LASTEXITCODE -ne 0) { throw "Installing the add-ons failed. Quit Claude Desktop (tray icon - Quit) and run this installer again." }
 Ok "mcp 1.30.0, pywin32, pillow, openpyxl"
 
 # ---------------------------------------------------------------- 4. self-check
 Step 4 "Check the server loads"
 $count = & $Py -c "import asyncio, sys; sys.path.insert(0, r'$Dest'); import autocad_mcp as a; print(len(asyncio.run(a.mcp.list_tools())))"
-if ($LASTEXITCODE -ne 0 -or "$count".Trim() -ne "19") { throw "Server check failed (got '$count', expected 19)." }
-Ok "19 commands"
+if ($LASTEXITCODE -ne 0 -or "$count".Trim() -ne "21") { throw "Server check failed (got '$count', expected 21)." }
+Ok "21 commands"
 
 # ---------------------------------------------------------------- 5. Claude config
 Step 5 "Add autocad-mcp to Claude Desktop"
@@ -148,7 +155,7 @@ if ($acad) {
 
 # ---------------------------------------------------------------- done
 Write-Host ""
-Write-Host "Installed AutoCAD-MCP v1.1 in $Dest" -ForegroundColor Green
+Write-Host "Installed AutoCAD-MCP v1.4 in $Dest" -ForegroundColor Green
 Write-Host "Created by Mohd Yusuf - AI with your approval, not AI in control."
 Write-Host ""
 Write-Host "NEXT:"
