@@ -1,4 +1,4 @@
-# AutoCAD-MCP v1.4
+# AutoCAD-MCP v1.4.1
 
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
@@ -71,7 +71,7 @@ The connector number (right half) is written for confident pairs. A blank or wro
   pairs each OPC with its partner (reciprocal reference + line number / existing number / description / pipe),
   and dry-runs numbers for the connected drawing. Existing valid numbers are kept; ambiguous, one-sided,
   duplicate and conflicting connectors are reported, not changed. The change log is saved first.
-- *"review the OPCs"* → `opc_review`: for every pair it could only match by position, AutoCAD zooms to the OPC, highlights it and its partner, and shows a suggestion (line number traced along the pipe, equipment at the pipe end, or partner by position): **Yes** accept / **No** skip / **Cancel** stop. Accepted ones go into one dry-run plan.
+- *"review the OPCs"* → `opc_review`: for every pair it could only match by position, AutoCAD zooms to the OPC, highlights it and its partner, and shows a suggestion (line number traced along the pipe, equipment at the pipe end, or partner by position): **Yes** accept / **No** skip / **Cancel** stop. Accepted ones go into one dry-run plan; each box shows both ends as `[drawing | number]` before → after. The review runs on screen while the chat waits; say *"done"* and Claude picks up the plan (`opc_review_status`).
 - *"show me 3C332"* → `opc_show`: zooms to that OPC and highlights it (view only).
 - `preview_and_approve` → **Keep / Undo** on your screen.
 - *"verify / check the OPCs"* → `opc_verify`: every issue as ERROR / WARNING / INFORMATION (drawing, handle,

@@ -1,4 +1,4 @@
-# autocad_mcp.py - AutoCAD-MCP v1.4 (4 Dec 2026)
+# autocad_mcp.py - AutoCAD-MCP v1.4.1 (4 Dec 2026)
 # Created by Mohd Yusuf. MIT License.
 #
 # WHAT THIS IS: a human-approval gate, NOT a sandbox.
@@ -50,8 +50,8 @@ Never use Desktop Commander, a shell, PowerShell, Python/LISP scripts, SendComma
 access to read or change a drawing - that bypasses the user's MCP Allow, dry run, Keep/Undo and
 privacy gates. If no AutoCAD-MCP tool can do a step, tell the user what is missing and stop; do not
 work around it.
-P&ID off-page connectors: opc_connect -> preview_and_approve -> opc_verify; opc_review walks the user through
-the unresolved (Low) pairs on screen; opc_show(handle) points to any OPC when you mention one. For any request to verify,
+P&ID off-page connectors: opc_connect -> preview_and_approve -> opc_verify; opc_review starts an on-screen walk-through
+of the unresolved (Low) pairs and returns at once - when the user says done, call opc_review_status() for the plan; opc_show(handle) points to any OPC when you mention one. For any request to verify,
 check, validate, audit or inspect OPCs, RUN opc_verify (do not only describe the checks) and report
 every issue with its severity and the PASS / PASS WITH WARNINGS / FAIL result.
 Work in this order for ANY drafting job (markup or direct command):
@@ -273,7 +273,7 @@ def disconnect_drawing() -> str:
 def status() -> str:
     """READ-ONLY. AutoCAD version, active drawing, connected drawing, open plans, log file."""
     out = {"connected_drawing": SESSION.get("path"), "open_plans": len(PLANS), "log_file": LOG_FILE,
-           "app": "AutoCAD-MCP v1.4 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
+           "app": "AutoCAD-MCP v1.4.1 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
            "gate": "dry run -> Yes/No box -> backup -> apply", "session_hours": SESSION_HOURS}
     try:
         a = app()
@@ -284,6 +284,10 @@ def status() -> str:
     if SESSION:
         left = SESSION_HOURS * 3600 - (time.time() - SESSION["started"])
         out["session_minutes_left"] = max(0, int(left // 60))
+    out["plans"] = [{"plan_id": k, "minutes_left": max(0, int((PLAN_TTL_SECONDS - (time.time() - v["created"])) // 60)),
+                     "what": str(v.get("strategy", v.get("summary", "")))[:160]} for k, v in PLANS.items()]
+    if REVIEW:
+        out["opc_review"] = REVIEW.get("state")
     return json.dumps(out)
 
 
@@ -2212,67 +2216,124 @@ def _desc_index(o):
     return None
 
 
-@mcp.tool()
-@logged
-def opc_review(max_items: int = 80, current_only: bool = True) -> str:
-    """On-screen walk-through of the Low-confidence OPC pairs (matched by position only) in the CONNECTED drawing.
-    For each one AutoCAD zooms to the OPC, highlights it and its proposed partner, and a box shows the suggestion
-    (line number traced along the pipe, equipment at the pipe end, or partner by position): Yes = accept,
-    No = skip, Cancel = stop. Accepted pairs are numbered and accepted descriptions written (never TO/FROM) in ONE
-    dry-run plan. Changes nothing itself. Then preview_and_approve(plan_id), then opc_verify(plan_id)."""
-    cfg = opc_config()
-    d = doc()
+REVIEW = {}       # background OPC review: state, result
+
+
+def _review_run(cfg, d, max_items, current_only):
+    """The review itself (runs in its own thread so the chat does not time out while the user clicks)."""
     FORCED.clear()
-    sheets, off, dup, notes = _scan_all(cfg, ask=True, current_only=current_only)
+    sheets, off, dup, notes = _scan_all(cfg, ask=False, current_only=current_only)
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
     low = [p for p in pairs if p["conf"] == "Low" and same_path(p["x"]["doc"], d.FullName)][:max_items]
     if not low:
-        return "No Low-confidence pairs to review. Run opc_connect for the plan or opc_verify for the report."
+        return {"plan": "No Low-confidence pairs to review. Run opc_connect for the plan or opc_verify for the report."}
+    w_ = len(str(cfg.get("number_format", "02")))
+    scope = cfg.get("pair_scope", "sheet_pair")
+    key = lambda a, b: (a, b) if scope == "sheet_pair" else "ALL"
+    taken = {}                                 # numbers already used or planned, per scope - for the number shown
+    for P_ in pairs:
+        k = key(P_["a"], P_["b"])
+        for o in (P_["x"], P_["y"]):
+            if _num_ok(o["connector"]): taken.setdefault(k, set()).add(int(o["connector"]))
+    for q in props:
+        if q["what"] == "connector" and q["conf"] in ("High", "Medium") and _num_ok(q["new"]):
+            o = next((P_ for P_ in pairs if q["handle"] in (P_["x"]["handle"], P_["y"]["handle"])), None)
+            if o: taken.setdefault(key(o["a"], o["b"]), set()).add(int(q["new"]))
     accepted, writes, skipped, shown = [], [], 0, 0
-    try:
-        d.ActiveLayout = d.Layouts.Item("Model")
-    except Exception:
-        pass
+    try: d.ActiveLayout = d.Layouts.Item("Model")
+    except Exception: pass
     for i, p in enumerate(low, 1):
         x, y = p["x"], p["y"]
         text, w = _suggest(p)
+        k = key(p["a"], p["b"]); t = taken.setdefault(k, set())
+        n = 1
+        while n in t: n += 1
+        num = str(n).zfill(w_)
         for o in (x, y):
             try: d.HandleToObject(o["handle"]).Highlight(True)
             except Exception: pass
         _zoom_to(d, [x["handle"]])
         shown += 1
-        msg = (f"OPC review {i} of {len(low)}\n\n{p['a']}  OPC {x['handle']}  ({x['io']})  <->  {p['b']}  OPC {y['handle']}  ({y['io']})\n"
+        REVIEW["state"] = f"waiting for your answer on item {i} of {len(low)}"
+        msg = (f"OPC review {i} of {len(low)}\n\n"
+               f"{p['a']}  OPC {x['handle']} ({x['io']}):   [{x['target_raw'] or p['b']} | {x['connector'] or '--'}]  ->  [{x['target_raw'] or p['b']} | {num}]\n"
+               f"{p['b']}  OPC {y['handle']} ({y['io']}):   [{y['target_raw'] or p['a']} | {y['connector'] or '--'}]  ->  [{y['target_raw'] or p['a']} | {num}]\n"
                f"Partner is highlighted at X {y['x']}, Y {y['y']}.\n\nSuggestion: {text}\n\n"
-               "Yes = accept this pair" + (" and write the suggestion" if w else "") + "\nNo = skip\nCancel = stop the review")
+               "Yes = accept" + (" and write the suggestion" if w else "") + "    No = skip    Cancel = stop\n"
+               "(numbers are final in the preview)")
         ans = ctypes.windll.user32.MessageBoxW(0, msg, "AutoCAD-MCP - OPC review", 0x3 | 0x20 | 0x1000 | 0x40000)
         for o in (x, y):
             try: d.HandleToObject(o["handle"]).Highlight(False)
             except Exception: pass
-        if ans == 2: break                       # Cancel
-        if ans == 7: skipped += 1; continue      # No
-        accepted.append(p); FORCED.add((x["handle"], y["handle"]))
+        if ans == 2: break
+        if ans == 7: skipped += 1; continue
+        accepted.append(p); FORCED.add((x["handle"], y["handle"])); t.add(n)
         writes += w
     if not accepted:
         FORCED.clear()
-        return json.dumps({"reviewed": shown, "accepted": 0, "skipped": skipped, "plan": "Nothing accepted - no plan."})
-    # rebuild the analysis with the accepted pairs, then add the accepted description lines
+        return {"reviewed": shown, "accepted": 0, "skipped": skipped, "plan": "Nothing accepted - no plan."}
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
     mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium")]
     for o, val in writes:
-        k = _desc_index(o)
-        if k is None:
+        k2 = _desc_index(o)
+        if k2 is None:
             _iss(issues, "WARNING", o, "no empty DESCRIPTION line for the accepted suggestion", val, "all lines used",
                  "Type it in yourself."); continue
         mine.append({"sheet": o["sheet"], "doc": o["doc"], "handle": o["handle"], "tag": cfg["description_tag"].upper(),
-                     "index": k, "what": "description", "old": o["desc_lines"][k], "new": val, "referenced": o["target_raw"],
+                     "index": k2, "what": "description", "old": o["desc_lines"][k2], "new": val, "referenced": o["target_raw"],
                      "line_no": o["line_no"], "conf": "High", "reason": "accepted by you in the review",
                      "display_old": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}",
-                     "display_new": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}  (description line {k + 1}: {val})"})
+                     "display_new": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}  (description line {k2 + 1}: {val})"})
     FORCED.clear()
     OPC_LAST.clear()
-    rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC review",
-                     {"reviewed": shown, "accepted": len(accepted), "skipped": skipped})
-    return json.dumps(rep, indent=1)
+    return _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC review",
+                      {"reviewed": shown, "accepted": len(accepted), "skipped": skipped})
+
+
+@mcp.tool()
+@logged
+def opc_review(max_items: int = 80, current_only: bool = True) -> str:
+    """STARTS an on-screen walk-through of the Low-confidence OPC pairs (matched by position only) in the CONNECTED
+    drawing and returns at once. For each pair AutoCAD zooms to the OPC, highlights it and its partner, and a box
+    shows both ends as [drawing | number] before -> after plus the suggestion (line number traced along the pipe,
+    equipment at the pipe end, or partner by position): Yes = accept, No = skip, Cancel = stop. Accepted pairs and
+    descriptions go into ONE dry-run plan. When the user says they are done, call opc_review_status() for the
+    plan_id, then preview_and_approve(plan_id), then opc_verify(plan_id). Changes nothing itself."""
+    import threading
+    if REVIEW.get("thread") and REVIEW["thread"].is_alive():
+        return "A review is already running on screen. Finish it, then call opc_review_status()."
+    cfg = opc_config()
+    d = doc()
+    path = d.FullName
+    REVIEW.clear(); REVIEW["state"] = "starting"
+
+    def work():
+        try:
+            pythoncom.CoInitialize()
+            dd = next(app().Documents.Item(i) for i in range(app().Documents.Count)
+                      if same_path(app().Documents.Item(i).FullName, path))
+            REVIEW["result"] = _review_run(cfg, dd, max_items, current_only)
+            REVIEW["state"] = "finished"
+        except Exception as err:
+            REVIEW["result"] = {"error": str(err)}
+            REVIEW["state"] = "failed"
+            log(f"  opc_review failed: {err}")
+    REVIEW["thread"] = threading.Thread(target=work, daemon=True)
+    REVIEW["thread"].start()
+    return json.dumps({"review": "running on the AutoCAD screen - answer each box (Yes / No / Cancel)",
+                       "next": "when the user says done, call opc_review_status()"})
+
+
+@mcp.tool()
+@logged
+def opc_review_status() -> str:
+    """Result of the last opc_review: still running (which item), or finished with its plan_id (dry run) and the
+    planned changes. Changes nothing."""
+    if not REVIEW:
+        return "No review has been started. Use opc_review()."
+    if REVIEW.get("state") not in ("finished", "failed"):
+        return json.dumps({"review": REVIEW.get("state"), "next": "answer the boxes on screen, then ask again"})
+    return json.dumps(dict(REVIEW["result"], review=REVIEW["state"]), indent=1)
 
 
 @mcp.tool()
