@@ -1,4 +1,4 @@
-# AutoCAD-MCP v1.5
+# AutoCAD-MCP v1.6
 
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
@@ -61,22 +61,30 @@ Keep / Undo and privacy gates. If a step is not possible with the tools, the AI 
 For full certainty, turn other local tools (e.g. Desktop Commander) off in your AI client while you
 work on drawings.
 
-## P&ID off-page connectors (OPC) — v1.5
+## P&ID off-page connectors (OPC) — v1.6
 
-Each OPC shows **referenced drawing | connector number**, e.g. `A-102 | 07` on A-101 and `A-101 | 07` on A-102.
-The connector number (right half) is written for confident pairs. A blank or wrong drawing number (left half) is written only when exactly one drawing fits the line trace (`apply_drawing_suggestions`, on by default; set it to `false` to only report it). Everything goes through dry run → preview → Keep / Undo. Never TO / FROM, never descriptions.
+The OPC workflow is a whole-set status pass. Each existing OPC's `CONNECTOR_ID` number is
+colored directly: **green** means the connection is reciprocal, numbered consistently, and
+has no remaining errors; **red** means it is missing, wrong, ambiguous, unverified, or needs
+attention. Missing physical OPC symbols are reported and are not silently inserted.
 
-- *"connect the OPCs"* → `opc_connect`: reads the connected drawing (each layout = one drawing; number from the
-  title block, or you pick it once on screen), counts lines leaving / entering each drawing from the OPC arrow,
-  pairs each OPC with its partner (reciprocal reference + line number / existing number / description / pipe),
-  and dry-runs numbers for the connected drawing. Existing valid numbers are kept; ambiguous, one-sided,
-  duplicate and conflicting connectors are reported, not changed. The change log is saved first.
-- *"review the OPCs"* → `opc_review`, **sheet by sheet**: first a suggested sheet order for the flow (suggestion only). Then per sheet one box with lines IN / OUT, every issue (wrong or missing drawing number, connector numbers that don't match, one-sided lines, arrows) and the suggested fixes as `[drawing | number]` before → after. **Yes** circles the issue OPCs in **red** (numbered), then their partners on the other sheets in **green**; then accept or skip that sheet. The circles are temporary (layer `MCP-REVIEW-TEMP`, removed afterwards). Everything accepted goes into one dry-run plan → one **Keep / Undo**. Say *"done"* when finished and Claude picks up the plan (`opc_review_status`).
-- *"show me 3C332"* → `opc_show`: zooms to that OPC and highlights it (view only).
-- `preview_and_approve` → **Keep / Undo** on your screen.
-- *"verify / check the OPCs"* → `opc_verify`: every issue as ERROR / WARNING / INFORMATION (drawing, handle,
-  location, referenced drawing, connector, line number, expected, actual, action) and a **PASS / PASS WITH
-  WARNINGS / FAIL** result, plus an Excel report. After a kept plan it also checks the approved changes landed.
+- *"connect the OPCs"* → `opc_connect`: scans the connected drawing's layouts as sheets
+  (use `current_only=false` when the set spans multiple open DWGs), traces lines, pairs
+  reciprocal OPCs, and proposes all confident drawing/connector-number changes in **one**
+  dry-run plan. Existing valid numbers are preserved. One approval applies the complete plan,
+  including the number colors.
+- The command opens a **modeless OPC status window** beside AutoCAD. It shows the suggested
+  sheet order, IN/OUT counts, green/red totals, proposed changes, and every current issue.
+  The user can move through sheets manually while the summary stays visible.
+- Rerun `opc_connect` after corrections. The next summary reports **new**, **still open**, and
+  **resolved** issues and refreshes the number colors.
+- *"verify / check the OPCs"* → `opc_verify`: produces the detailed Excel report with
+  ERROR/WARNING/INFORMATION entries and PASS / PASS WITH WARNINGS / FAIL.
+- `opc_review` is retained as an alias for the same one-go status pass. `opc_show(handle)`
+  remains a view-only way to locate one OPC.
+
+Descriptions and line/equipment evidence may be read to match connections. Any accepted
+description suggestion remains subject to the normal dry-run → preview → Keep / Undo gate.
 
 Settings in `opc_config.json`: block and tag names, `pair_scope` (`sheet_pair` or `project`), `number_format`
 (`02`), `preserve_existing`, `reuse_retired_numbers`, `apply_drawing_suggestions`, `line_tag`, `line_number_regex`. Used numbers are kept in

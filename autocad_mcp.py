@@ -1,4 +1,4 @@
-# autocad_mcp.py - AutoCAD-MCP v1.5 (4 Dec 2026)
+# autocad_mcp.py - AutoCAD-MCP v1.6 (7 Dec 2026)
 # Created by Mohd Yusuf. MIT License.
 #
 # WHAT THIS IS: a human-approval gate, NOT a sandbox.
@@ -28,6 +28,8 @@
 #     Ledger of used numbers (no reuse of retired numbers). Scans all open drawings.
 #   - v1.2: OPC line trace - arrow toward the drawing = IN, away = OUT; IN pairs with OUT; blank or
 #     wrong left-cell sheet numbers worked out when only one sheet fits; missing lines flagged.
+#   - v1.6: opc_connect runs one whole-set status pass: connector-number attributes are colored green/red,
+#     one modeless summary stays beside AutoCAD, and reruns report new/resolved issues. Sheet order is suggestion only.
 #   - v1.1.1: P&ID off-page connector (OPC) numbering on ALL layouts of one drawing:
 #     opc_connect (read + dry run, asks you on screen to pick the sheet number if not found),
 #     opc_finish (own QC + Excel log via a Save As window). set_attribute step.
@@ -42,7 +44,7 @@
 # Install add-ons:  uv pip install "mcp==1.30.0" pywin32 pillow
 # (mcp version 2 renamed FastMCP, so this file needs the 1.30.0 pin.)
 
-import ctypes, datetime, functools, json, math, ntpath, os, shutil, tempfile, time, uuid
+import ctypes, datetime, functools, json, math, ntpath, os, shutil, tempfile, threading, time, uuid
 import pythoncom, win32com.client, win32gui, win32ui
 from win32com.client import VARIANT
 from mcp.server.fastmcp import FastMCP, Image
@@ -53,9 +55,11 @@ Never use Desktop Commander, a shell, PowerShell, Python/LISP scripts, SendComma
 access to read or change a drawing - that bypasses the user's MCP Allow, dry run, Keep/Undo and
 privacy gates. If no AutoCAD-MCP tool can do a step, tell the user what is missing and stop; do not
 work around it.
-P&ID off-page connectors: opc_connect -> preview_and_approve -> opc_verify; opc_review starts an on-screen walk-through
-of the unresolved (Low) pairs and returns at once - when the user says done, call opc_review_status() for the plan; opc_show(handle) points to any OPC when you mention one. For any request to verify,
-check, validate, audit or inspect OPCs, RUN opc_verify (do not only describe the checks) and report
+P&ID off-page connectors: opc_connect performs one whole-set scan, proposes all confident connector numbers in one dry-run,
+colors the CONNECTOR_ID number attributes green/red through the approval plan, and opens a modeless status summary. The user
+moves through sheets manually; rerun opc_connect after fixes. opc_review is kept as an alias for this pass. opc_show(handle)
+points to any OPC when you mention one. For any request to verify, check, validate, audit or inspect OPCs, RUN opc_verify
+(do not only describe the checks) and report
 every issue with its severity and the PASS / PASS WITH WARNINGS / FAIL result.
 Work in this order for ANY drafting job (markup or direct command):
 1. Study the markup (if given): list every requested change.
@@ -87,6 +91,11 @@ ALWAYS_ALLOWED = {"status", "disconnect_drawing"}           # these still work w
 IDLE_MINUTES = 30           # no call for this long = connection shuts off
 DISCONNECT_ON_SWITCH = True # another drawing becomes active = connection shuts off
 MAX_STEPS = 200             # steps in one drafting plan
+OPC_STATUS_GREEN = 3         # AutoCAD ACI green
+OPC_STATUS_RED = 1           # AutoCAD ACI red
+OPC_STATUS_VIEW = {"thread": None, "hwnd": None, "edit": None, "body": ""}
+OPC_STATUS_VIEW_PROC = None
+OPC_STATUS_VIEW_LOCK = threading.RLock()
 
 MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, IDYES = 0x4, 0x30, 0x100, 6
 MB_TOPMOST, MB_SYSTEMMODAL, MB_SETFOREGROUND = 0x40000, 0x1000, 0x10000
@@ -276,7 +285,7 @@ def disconnect_drawing() -> str:
 def status() -> str:
     """READ-ONLY. AutoCAD version, active drawing, connected drawing, open plans, log file."""
     out = {"connected_drawing": SESSION.get("path"), "open_plans": len(PLANS), "log_file": LOG_FILE,
-           "app": "AutoCAD-MCP v1.5 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
+           "app": "AutoCAD-MCP v1.6 - created by Mohd Yusuf", "paused": paused(), "privacy_mode": private(), "idle_shut_off_minutes": IDLE_MINUTES,
            "gate": "dry run -> Yes/No box -> backup -> apply", "session_hours": SESSION_HOURS}
     try:
         a = app()
@@ -289,8 +298,8 @@ def status() -> str:
         out["session_minutes_left"] = max(0, int(left // 60))
     out["plans"] = [{"plan_id": k, "minutes_left": max(0, int((PLAN_TTL_SECONDS - (time.time() - v["created"])) // 60)),
                      "what": str(v.get("strategy", v.get("summary", "")))[:160]} for k, v in PLANS.items()]
-    if REVIEW:
-        out["opc_review"] = REVIEW.get("state")
+    if OPC_STATUS_VIEW.get("thread") and OPC_STATUS_VIEW["thread"].is_alive():
+        out["opc_review"] = "status_window_open"
     return json.dumps(out)
 
 
@@ -643,7 +652,7 @@ def drawing_info() -> str:
 
 NEW_TYPES = {"line", "pline", "rect", "circle", "arc", "text", "mtext", "insert_block", "dim_aligned", "create_layer"}
 EDIT_TYPES = {"move", "copy", "rotate", "scale", "erase", "set_layer", "set_text", "set_text_height", "offset",
-              "set_attribute"}
+              "set_attribute", "set_attribute_color"}
 
 
 def _num(s, k, default=None, positive=False):
@@ -773,6 +782,19 @@ def _validate(d, steps, layer_names, locked, block_names):
                     if len([a for a in e.GetAttributes() if a.TagString.upper() == tag]) <= idx:
                         raise ValueError(f"handle {r} has no attribute {tag} #{idx}")
                 desc = f"ATTRIBUTE {tag}{'#' + str(idx) if idx else ''} of {n} -> '{str(s['text'])[:30]}'"
+            elif t == "set_attribute_color":
+                tag = str(s.get("tag", "")).upper(); idx = int(s.get("index", 0))
+                try: color = int(s.get("color"))
+                except (TypeError, ValueError): raise ValueError("'color' must be an AutoCAD color index")
+                if color < 1 or color > 256: raise ValueError("'color' must be between 1 and 256")
+                if not tag: raise ValueError("'tag' is missing")
+                for r in refs:
+                    if str(r).startswith("$"): continue
+                    e = d.HandleToObject(str(r))
+                    if not getattr(e, "HasAttributes", False): raise ValueError(f"handle {r} has no attributes")
+                    if len([a for a in e.GetAttributes() if a.TagString.upper() == tag]) <= idx:
+                        raise ValueError(f"handle {r} has no attribute {tag} #{idx}")
+                desc = f"ATTRIBUTE COLOR {tag}{'#' + str(idx) if idx else ''} of {n} -> ACI {color}"
             elif t == "offset":
                 desc = f"OFFSET {n} by {_num(s,'distance'):g}"; makes[i] = True; new_count += n
             lines.append(f"{i}. {desc}")
@@ -800,6 +822,7 @@ def dry_run_steps(strategy: str, assumptions: str, steps: list[dict]) -> str:
       {"type":"set_layer","handles","layer"}  {"type":"set_text","handles","text"}
       {"type":"set_text_height","handles","height"}  {"type":"offset","handles","distance"}
       {"type":"set_attribute","handles","tag","index"(0 = first attribute with that tag),"text"}
+      {"type":"set_attribute_color","handles","tag","index","color"(AutoCAD color index)}
     handles may be existing handles or "$n" = everything created by earlier step n."""
     if not strategy.strip() or not assumptions.strip():
         return "Write the strategy and the assumptions first (the user reads them). No plan created."
@@ -902,6 +925,10 @@ def _run_step(d, s, created_by, i, undo):
             tag = str(s["tag"]).upper(); idx = int(s.get("index", 0))
             a = [x for x in e.GetAttributes() if x.TagString.upper() == tag][idx]
             undo.append(("attr", e.Handle, tag, idx, a.TextString)); a.TextString = str(s["text"])
+        elif t == "set_attribute_color":
+            tag = str(s["tag"]).upper(); idx = int(s.get("index", 0)); color = int(s["color"])
+            a = [x for x in e.GetAttributes() if x.TagString.upper() == tag][idx]
+            undo.append(("attr_color", e.Handle, tag, idx, int(a.Color))); a.Color = color
         elif t == "offset":
             for c in e.Offset(float(s["distance"])):
                 undo.append(("created", c.Handle)); out.append(c)
@@ -926,6 +953,8 @@ def _revert(d, undo):
             elif kind == "prop": setattr(e, rec[2], rec[3])
             elif kind == "attr":
                 [x for x in e.GetAttributes() if x.TagString.upper() == rec[2]][rec[3]].TextString = rec[4]
+            elif kind == "attr_color":
+                [x for x in e.GetAttributes() if x.TagString.upper() == rec[2]][rec[3]].Color = rec[4]
         except Exception as err:
             problems.append(f"{rec[0]} {rec[1]}: {str(err)[:60]}")
     return problems
@@ -1020,7 +1049,7 @@ def preview_and_approve(plan_id: str) -> str:
             except Exception as err: failed.append(f"erase {rec[1]}: {str(err)[:60]}")
     d.EndUndoMark()
     erased = {r[1] for r in undo if r[0] == "erase"}
-    kept = [h for h in dict.fromkeys(r[1] for r in undo if r[0] in ("created", "move", "rotate", "scale", "prop", "attr"))
+    kept = [h for h in dict.fromkeys(r[1] for r in undo if r[0] in ("created", "move", "rotate", "scale", "prop", "attr", "attr_color"))
             if h not in erased]
     DONE_JOBS[plan_id] = {"kept": kept, "erased": [r[1] for r in undo if r[0] == "erase"],
                           "layers": [r[1] for r in undo if r[0] == "layer"], "steps": len(p["steps"])}
@@ -2148,9 +2177,202 @@ def _summary(sheets, off, pairs, issues, props, result, extra=None):
     return r
 
 
+def _opc_status_history_path(d):
+    return os.path.join(_report_dir(d), "opc_status_history.json")
+
+
+def _opc_issue_key(i):
+    return "|".join(str(i.get(k, "")) for k in
+                    ("severity", "drawing", "layout", "handle", "issue", "expected", "actual"))
+
+
+def _opc_issue_label(i):
+    return (f"{i.get('severity', '')}  {i.get('drawing', '') or '(sheet)'}  "
+            f"{i.get('handle', '') or '(sheet)'}: {_hide(i.get('issue', ''))}")
+
+
+def _opc_issue_diff(d, issues):
+    current = {_opc_issue_key(i): _opc_issue_label(i) for i in issues
+               if i.get("severity") in ("ERROR", "WARNING")}
+    previous, previous_labels = set(), {}
+    try:
+        with open(_opc_status_history_path(d), encoding="utf-8") as f:
+            old = json.load(f)
+        previous = set(old.get("keys", []))
+        previous_labels = old.get("labels", {})
+    except Exception:
+        pass
+    new_keys, resolved_keys = current.keys() - previous, previous - current.keys()
+    diff = {
+        "new_issue_count": len(new_keys),
+        "resolved_issue_count": len(resolved_keys),
+        "new_issues": [current[k] for k in sorted(new_keys)][:80],
+        "resolved_issues": [previous_labels.get(k, k) for k in sorted(resolved_keys)][:80],
+    }
+    try:
+        os.makedirs(os.path.dirname(_opc_status_history_path(d)), exist_ok=True)
+        with open(_opc_status_history_path(d), "w", encoding="utf-8") as f:
+            json.dump({"updated": datetime.datetime.now().isoformat(),
+                       "keys": sorted(current), "labels": current}, f, indent=1)
+    except OSError:
+        pass
+    return diff
+
+
+def _opc_status_color(o, bad_handles):
+    return (OPC_STATUS_GREEN
+            if o.get("status") == "Valid" and _num_ok(o.get("connector", "")) and
+            o.get("handle") not in bad_handles else OPC_STATUS_RED)
+
+
+def _opc_status_ops(d, sheets, off, issues, cfg):
+    connector_tag = cfg.get("connector_tag", "CONNECTOR_ID").upper()
+    bad = {str(i.get("handle")) for i in issues
+           if i.get("severity") in ("ERROR", "WARNING") and i.get("handle")}
+    ops = []
+    for S in sheets.values():
+        for o in S.get("opcs", []):
+            if not same_path(o.get("doc", ""), d.FullName):
+                continue
+            desired = _opc_status_color(o, bad)
+            try:
+                e = d.HandleToObject(o["handle"])
+                attrs = [a for a in e.GetAttributes()
+                         if a.TagString.upper() == connector_tag]
+                if attrs and int(attrs[0].Color) != desired:
+                    ops.append({"handle": o["handle"], "tag": connector_tag,
+                                "index": 0, "color": desired})
+            except Exception:
+                pass
+    for o in off:
+        if not same_path(o.get("doc", ""), d.FullName):
+            continue
+        try:
+            e = d.HandleToObject(o["handle"])
+            attrs = [a for a in e.GetAttributes()
+                     if a.TagString.upper() == connector_tag]
+            if attrs and int(attrs[0].Color) != OPC_STATUS_RED:
+                ops.append({"handle": o["handle"], "tag": connector_tag,
+                            "index": 0, "color": OPC_STATUS_RED})
+        except Exception:
+            pass
+    return ops
+
+
+def _opc_status_text(sheets, pairs, issues, mine, flow, diff):
+    bad = {str(i.get("handle")) for i in issues
+           if i.get("severity") in ("ERROR", "WARNING") and i.get("handle")}
+    rows = ["AutoCAD-MCP OPC STATUS", "=" * 28,
+            "This window is modeless: move through sheets in AutoCAD; rerun opc_connect after fixes.",
+            f"Scope: {len(sheets)} sheet(s), {len(pairs)} matched connection(s)",
+            f"Connector numbers: green {sum(_opc_status_color(o, bad) == OPC_STATUS_GREEN for S in sheets.values() for o in S.get('opcs', []))}, "
+            f"red {sum(_opc_status_color(o, bad) == OPC_STATUS_RED for S in sheets.values() for o in S.get('opcs', []))}",
+            f"New issues: {diff.get('new_issue_count', 0)}   Resolved: {diff.get('resolved_issue_count', 0)}"]
+    if flow:
+        rows += ["", "Suggested sheet order (suggestion only):"]
+        rows += [f"  {f['series']}: {' -> '.join(f['suggested'])}" for f in flow]
+    rows += ["", "Per-sheet status:"]
+    for s, S in sorted(sheets.items()):
+        vals = [_opc_status_color(o, bad) for o in S.get("opcs", [])]
+        rows.append(f"  {s}  IN {sum(o.get('io') == 'IN' for o in S.get('opcs', []))} / "
+                    f"OUT {sum(o.get('io') == 'OUT' for o in S.get('opcs', []))}  "
+                    f"green {vals.count(OPC_STATUS_GREEN)} / red {vals.count(OPC_STATUS_RED)}")
+    if mine:
+        rows += ["", f"Number/reference changes proposed in one plan: {len(mine)}"]
+        rows += [f"  {q['sheet']} {q['handle']}: {q['display_old']} -> {q['display_new']}" for q in mine[:20]]
+        if len(mine) > 20:
+            rows.append(f"  ... {len(mine) - 20} more in the plan")
+    active = [i for i in issues if i.get("severity") in ("ERROR", "WARNING")]
+    if active:
+        rows += ["", f"Potential OPCs needing attention ({len(active)}):"]
+        rows += [f"  {_opc_issue_label(i)}" for i in active[:40]]
+        if len(active) > 40:
+            rows.append(f"  ... {len(active) - 40} more; see the Excel report")
+    if diff.get("resolved_issues"):
+        rows += ["", "Resolved since the previous run:"]
+        rows += [f"  {x}" for x in diff["resolved_issues"][:30]]
+    return "\n".join(rows)
+
+
+def _status_window_proc(hwnd, msg, wparam, lparam):
+    if msg == 0x0010:  # WM_CLOSE
+        ctypes.windll.user32.DestroyWindow(hwnd)
+        return 0
+    if msg == 0x0002:  # WM_DESTROY
+        ctypes.windll.user32.PostQuitMessage(0)
+        return 0
+    if msg == 0x0005 and OPC_STATUS_VIEW.get("edit"):  # WM_SIZE
+        width, height = lparam & 0xFFFF, (lparam >> 16) & 0xFFFF
+        ctypes.windll.user32.MoveWindow(OPC_STATUS_VIEW["edit"], 8, 8,
+                                        max(100, width - 16), max(100, height - 16), True)
+        return 0
+    return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+def _status_window_loop(title, body):
+    global OPC_STATUS_VIEW_PROC
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint,
+                                 ctypes.c_size_t, ctypes.c_ssize_t)
+    OPC_STATUS_VIEW_PROC = WNDPROC(_status_window_proc)
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [("style", ctypes.c_uint), ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", ctypes.c_void_p), ("hIcon", ctypes.c_void_p),
+                    ("hCursor", ctypes.c_void_p), ("hbrBackground", ctypes.c_void_p),
+                    ("lpszMenuName", ctypes.c_wchar_p), ("lpszClassName", ctypes.c_wchar_p)]
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+    class MSG(ctypes.Structure):
+        _fields_ = [("hwnd", ctypes.c_void_p), ("message", ctypes.c_uint),
+                    ("wParam", ctypes.c_size_t), ("lParam", ctypes.c_ssize_t),
+                    ("time", ctypes.c_uint), ("pt", POINT)]
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+    cls = "AutoCADMcpOpcStatus"
+    wc = WNDCLASSW(0, OPC_STATUS_VIEW_PROC, 0, 0, hinst, None,
+                   user32.LoadCursorW(None, 32512), None, None, cls)
+    user32.RegisterClassW(ctypes.byref(wc))
+    hwnd = user32.CreateWindowExW(0x80, cls, title, 0x00CF0000 | 0x10000000,
+                                  60, 60, 660, 760, None, None, hinst, None)
+    edit = user32.CreateWindowExW(0x00000200, "EDIT", body,
+                                  0x40000000 | 0x10000000 | 0x00200000 | 0x00000004 |
+                                  0x00000800 | 0x00000040 | 0x00000080,
+                                  8, 8, 644, 724, hwnd, None, hinst, None)
+    with OPC_STATUS_VIEW_LOCK:
+        OPC_STATUS_VIEW.update(hwnd=hwnd, edit=edit, body=body)
+    user32.ShowWindow(hwnd, 5)
+    user32.UpdateWindow(hwnd)
+    msg = MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        user32.TranslateMessage(ctypes.byref(msg))
+        user32.DispatchMessageW(ctypes.byref(msg))
+    with OPC_STATUS_VIEW_LOCK:
+        OPC_STATUS_VIEW.update(hwnd=None, edit=None, thread=None)
+
+
+def _show_opc_status(title, body):
+    with OPC_STATUS_VIEW_LOCK:
+        hwnd, edit = OPC_STATUS_VIEW.get("hwnd"), OPC_STATUS_VIEW.get("edit")
+        OPC_STATUS_VIEW["body"] = body
+        if hwnd:
+            ctypes.windll.user32.SetWindowTextW(hwnd, title)
+            ctypes.windll.user32.SetWindowTextW(edit, body)
+            ctypes.windll.user32.ShowWindow(hwnd, 5)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            return
+        th = OPC_STATUS_VIEW.get("thread")
+        if th and th.is_alive():
+            return
+        th = threading.Thread(target=_status_window_loop, args=(title, body), daemon=True)
+        OPC_STATUS_VIEW["thread"] = th
+        th.start()
+
+
 # ---------------- tools ----------------
-def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None):
-    """Shared Level 3: save the change log, then dry_run_steps for `mine` (changes in the connected drawing)."""
+def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None, color_ops=None):
+    """Shared Level 3: save the change log, then dry_run_steps for `mine` and status colors."""
+    color_ops = color_ops or []
     before = {o["handle"]: {"desc_lines": list(o["desc_lines"]), "target_raw": o["target_raw"], "sheet": s}
               for s, S in sheets.items() if same_path(S.get("doc", ""), d.FullName) for o in S["opcs"]}
     logp = _report_path(d, "Plan")
@@ -2160,8 +2382,9 @@ def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None):
     rep = _summary(sheets, off, pairs, issues, mine, _result(issues),
                    dict({"planned_changes": [f"{q['sheet']} {q['handle']}: [{q['display_old']}] -> [{q['display_new']}] | "
                                              f"{q['what']} | line {q['line_no'] or '-'} | {q['conf']} | {_hide(q['reason'])}"
-                                             for q in mine[:200]], "change_log_saved": logp}, **(extra or {})))
-    if not mine:
+                                             for q in mine[:200]], "status_color_changes": len(color_ops),
+                         "change_log_saved": logp}, **(extra or {})))
+    if not mine and not color_ops:
         rep["plan"] = "Nothing to change in this drawing. Run opc_verify() for the verification report."
         return rep
     if len(mine) <= MAX_STEPS:
@@ -2171,14 +2394,21 @@ def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None):
         grp = {}
         for q in mine: grp.setdefault((q["tag"], q["index"], q["new"]), []).append(q["handle"])
         steps = [{"type": "set_attribute", "handles": h, "tag": t, "index": i, "text": v} for (t, i, v), h in grp.items()]
+    if color_ops:
+        cgrp = {}
+        for q in color_ops:
+            cgrp.setdefault((q["tag"], q["index"], q["color"]), []).append(q["handle"])
+        steps += [{"type": "set_attribute_color", "handles": h, "tag": t, "index": i, "color": c}
+                  for (t, i, c), h in cgrp.items()]
     n = {w: len([q for q in mine if q["what"] == w]) for w in ("connector", "sheet", "description")}
     strategy = (f"{title} in {d.Name}: {n['connector']} connector numbers (right half), {n['sheet']} referenced drawing "
                 f"numbers (left half, only where exactly one drawing fits the trace), {n['description']} description lines "
-                "(only the suggestions you accepted; never TO/FROM).")
+                f"and {len(color_ops)} connector-number color updates; only accepted suggestions are written, never TO/FROM.")
     assumptions = ("IN/OUT from the arrow; pairs need a reciprocal drawing reference plus line number (on the OPC, near it "
                    "or traced along the pipe), existing number, description, equipment at the pipe end, or your acceptance "
                    "in the review. Low-confidence, one-sided, duplicate and conflicting connectors are only reported. Scope: "
-                   f"{cfg.get('pair_scope', 'sheet_pair')}; format {cfg.get('number_format', '02')}; existing valid numbers kept.")
+                   f"{cfg.get('pair_scope', 'sheet_pair')}; format {cfg.get('number_format', '02')}; existing valid numbers kept. "
+                   "Green means verified; red means attention or unverified.")
     plan = dry_run_steps(strategy, assumptions, steps)
     try: OPC_LAST["plan"] = json.loads(plan).get("plan_id")
     except Exception: pass
@@ -2189,13 +2419,11 @@ def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None):
 @mcp.tool()
 @logged
 def opc_connect(current_only: bool = True) -> str:
-    """P&ID off-page connectors - Levels 1-3 (study, match, dry run) for the CONNECTED drawing (each layout = one
-    drawing; current_only=False also reads the other open drawings). Works out lines leaving / entering each
-    drawing, follows each pipe for its line number, matches each OPC with its partner (reciprocal reference, line
-    number, existing number, description, equipment, pipe) and plans connector numbers (same number at both ends,
-    existing valid numbers kept) plus the left-half drawing number where exactly one drawing fits. Ambiguous,
-    one-sided, duplicate and conflicting connectors are flagged, NOT changed - use opc_review for those.
-    Never TO/FROM. Saves the change log first. Changes nothing. Then preview_and_approve(plan_id), then opc_verify(plan_id)."""
+    """P&ID OPC whole-set pass: analyze, propose all confident numbers in one dry run,
+    color the CONNECTOR_ID number attributes green/red, and show a modeless summary.
+    The user moves through sheets manually. Existing valid numbers are kept; ambiguous,
+    one-sided, duplicate and conflicting connectors remain red and are reported. Run
+    preview_and_approve(plan_id) once, then rerun opc_connect after fixes."""
     cfg = opc_config()
     d = doc()
     FORCED.clear()
@@ -2205,10 +2433,18 @@ def opc_connect(current_only: bool = True) -> str:
     pairs, issues, props = _analyse(sheets, off, dup, cfg, _ledger(d))
     for n in notes:
         _iss(issues, "INFORMATION", None, n, "", "", "See note.")
+    diff = _opc_issue_diff(d, issues)
+    flow = _flow_order(sheets, pairs)
+    color_ops = _opc_status_ops(d, sheets, off, issues, cfg)
     mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium") and not q.get("review_only")]
+    _show_opc_status("AutoCAD-MCP - OPC status", _opc_status_text(sheets, pairs, issues, mine, flow, diff))
     OPC_LAST.clear()
-    rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC connector numbers",
-                     {"next": "opc_review() walks you through the Low / unresolved OPCs on screen with suggestions"})
+    rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC whole-set status",
+                     {"next": "preview_and_approve(plan_id) once; move through sheets in AutoCAD; rerun opc_connect after fixes",
+                      "status_view": "modeless OPC status window is open",
+                      "new_issue_count": diff["new_issue_count"],
+                      "resolved_issue_count": diff["resolved_issue_count"]},
+                     color_ops=color_ops)
     return json.dumps(rep, indent=1)
 
 
@@ -2423,48 +2659,21 @@ def _review_run(cfg, d, max_items, current_only):
 @mcp.tool()
 @logged
 def opc_review(max_items: int = 80, current_only: bool = True) -> str:
-    """STARTS the on-screen OPC review of the CONNECTED drawing, SHEET BY SHEET, and returns at once. First a box with
-    the suggested sheet order for the flow (suggestion only). Then per sheet: one summary box (lines IN / OUT, every
-    issue incl. wrong or missing drawing numbers and connector numbers, suggested fixes as [drawing | number] before
-    -> after, pairs needing confirmation) -> issue OPCs circled RED and numbered -> their partners on other sheets
-    circled GREEN -> accept / skip the sheet. Markers are temporary (layer MCP-REVIEW-TEMP, removed afterwards).
-    Accepted fixes go into ONE dry-run plan. When the user says done, call opc_review_status() for the plan_id,
-    then preview_and_approve(plan_id) (one Keep / Undo for everything), then opc_verify(plan_id)."""
-    import threading
-    if REVIEW.get("thread") and REVIEW["thread"].is_alive():
-        return "A review is already running on screen. Finish it, then call opc_review_status()."
-    cfg = opc_config()
-    d = doc()
-    path = d.FullName
-    REVIEW.clear(); REVIEW["state"] = "starting"
+    """Compatibility alias for the v1.6 whole-set OPC status pass.
 
-    def work():
-        try:
-            pythoncom.CoInitialize()
-            dd = next(app().Documents.Item(i) for i in range(app().Documents.Count)
-                      if same_path(app().Documents.Item(i).FullName, path))
-            REVIEW["result"] = _review_run(cfg, dd, max_items, current_only)
-            REVIEW["state"] = "finished"
-        except Exception as err:
-            REVIEW["result"] = {"error": str(err)}
-            REVIEW["state"] = "failed"
-            log(f"  opc_review failed: {err}")
-    REVIEW["thread"] = threading.Thread(target=work, daemon=True)
-    REVIEW["thread"].start()
-    return json.dumps({"review": "running on the AutoCAD screen - answer each box (Yes / No / Cancel)",
-                       "next": "when the user says done, call opc_review_status()"})
+    ``max_items`` is retained for callers of the v1.5 tool signature; the v1.6
+    workflow reports the whole set and does not paginate by sheet.
+    """
+    return opc_connect(current_only=current_only)
 
 
 @mcp.tool()
 @logged
 def opc_review_status() -> str:
-    """Result of the last opc_review: still running (which item), or finished with its plan_id (dry run) and the
-    planned changes. Changes nothing."""
-    if not REVIEW:
-        return "No review has been started. Use opc_review()."
-    if REVIEW.get("state") not in ("finished", "failed"):
-        return json.dumps({"review": REVIEW.get("state"), "next": "answer the boxes on screen, then ask again"})
-    return json.dumps(dict(REVIEW["result"], review=REVIEW["state"]), indent=1)
+    """Compatibility status endpoint for the v1.6 modeless summary window."""
+    if OPC_STATUS_VIEW.get("thread") and OPC_STATUS_VIEW["thread"].is_alive():
+        return json.dumps({"status": "open", "next": "move through sheets in AutoCAD or rerun opc_connect"})
+    return "No OPC status window is open. Run opc_connect()."
 
 
 @mcp.tool()
