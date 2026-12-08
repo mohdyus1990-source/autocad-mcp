@@ -1,5 +1,7 @@
 # AutoCAD-MCP v1.5
 
+OPC development build. Install on a test Windows profile if you need to retain a core installation on the same PC. Both installers use the same install folder and AutoCAD ribbon.
+
 **Let Claude do drafting work in AutoCAD — only with your approval, on your screen.**
 
 Created by **Mohd Yusuf**.
@@ -32,7 +34,7 @@ and you click **Keep** or **Undo**. Nothing changes in your drawing without your
 Open **PowerShell** (Start > type PowerShell > Enter) and paste:
 
 ```powershell
-irm https://raw.githubusercontent.com/mohdyus1990-source/autocad-mcp/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/mohdyus1990-source/autocad-mcp/dev/opc/install.ps1 | iex
 ```
 
 Tip: have AutoCAD open while you run it — the installer can then set up AutoCAD for you (it asks first).

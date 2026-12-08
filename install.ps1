@@ -2,7 +2,7 @@
 # Created by Mohd Yusuf. MIT License.
 #
 # Run in PowerShell (normal user, not admin):
-#   irm https://raw.githubusercontent.com/mohdyus1990-source/autocad-mcp/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/mohdyus1990-source/autocad-mcp/dev/opc/install.ps1 | iex
 #
 # What it does (nothing else):
 #   1. installs uv (a small Python manager) if it is missing - uv brings its own Python
@@ -14,7 +14,7 @@
 # Run it again to update. uninstall.ps1 removes it.
 
 $ErrorActionPreference = "Stop"
-$Repo = "https://raw.githubusercontent.com/mohdyus1990-source/autocad-mcp/main"
+$Repo = "https://raw.githubusercontent.com/mohdyus1990-source/autocad-mcp/dev/opc"
 $Dest = Join-Path $env:USERPROFILE "mcp\autocad-mcp"
 $Py   = Join-Path $Dest ".venv\Scripts\python.exe"
 $Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
