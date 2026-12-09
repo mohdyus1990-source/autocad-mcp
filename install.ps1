@@ -1,4 +1,4 @@
-# install.ps1 - AutoCAD-MCP v1.5 installer for Windows
+# install.ps1 - AutoCAD-MCP v1.6 installer for Windows
 # Created by Mohd Yusuf. MIT License.
 #
 # Run in PowerShell (normal user, not admin):
@@ -23,7 +23,7 @@ function Step($n, $text) { Write-Host ""; Write-Host "[$n/6] $text" -ForegroundC
 function Ok($text)   { Write-Host "      OK  $text" -ForegroundColor Green }
 function Warn($text) { Write-Host "      !!  $text" -ForegroundColor Yellow }
 
-Write-Host "AutoCAD-MCP v1.5 installer - created by Mohd Yusuf" -ForegroundColor White
+Write-Host "AutoCAD-MCP v1.6 installer - created by Mohd Yusuf" -ForegroundColor White
 Write-Host "Folder: $Dest"
 
 # ---------------------------------------------------------------- 1. uv
@@ -155,7 +155,7 @@ if ($acad) {
 
 # ---------------------------------------------------------------- done
 Write-Host ""
-Write-Host "Installed AutoCAD-MCP v1.5 in $Dest" -ForegroundColor Green
+Write-Host "Installed AutoCAD-MCP v1.6 in $Dest" -ForegroundColor Green
 Write-Host "Created by Mohd Yusuf - AI with your approval, not AI in control."
 Write-Host ""
 Write-Host "NEXT:"
