@@ -2416,6 +2416,41 @@ def _make_plan(d, cfg, sheets, off, pairs, issues, mine, title, extra=None, colo
     return rep
 
 
+OPC_JOB = {}          # background opc_connect job: thread, started, result, error
+OPC_JOB_WAIT = 120    # seconds a call waits for the job; kept well under the client's 180 s tool timeout
+
+
+def _opc_job_reply(wait):
+    """Wait up to `wait` seconds for the background job; return its result or a 'running' note."""
+    th = OPC_JOB.get("thread")
+    if th is not None:
+        th.join(timeout=max(1, min(int(wait), 150)))
+    if th is not None and th.is_alive():
+        return json.dumps({"status": "running",
+                           "elapsed_seconds": int(time.time() - OPC_JOB.get("started", time.time())),
+                           "next": "call opc_connect_result() to wait for the plan"})
+    if OPC_JOB.get("error"):
+        err = OPC_JOB["error"]
+        OPC_JOB.clear()
+        raise RuntimeError(f"opc_connect failed: {err}")
+    if "result" in OPC_JOB:
+        out = OPC_JOB.pop("result")
+        OPC_JOB.clear()
+        return out
+    return "No OPC connect job is running. Call opc_connect()."
+
+
+def _opc_job_main(current_only):
+    pythoncom.CoInitialize()
+    try:
+        OPC_JOB["result"] = _opc_connect_impl(current_only)
+    except Exception as err:
+        log(f"  ERROR opc_connect job: {err}")
+        OPC_JOB["error"] = str(err)
+    finally:
+        pythoncom.CoUninitialize()
+
+
 @mcp.tool()
 @logged
 def opc_connect(current_only: bool = True) -> str:
@@ -2423,7 +2458,31 @@ def opc_connect(current_only: bool = True) -> str:
     color the CONNECTOR_ID number attributes green/red, and show a modeless summary.
     The user moves through sheets manually. Existing valid numbers are kept; ambiguous,
     one-sided, duplicate and conflicting connectors remain red and are reported. Run
-    preview_and_approve(plan_id) once, then rerun opc_connect after fixes."""
+    preview_and_approve(plan_id) once, then rerun opc_connect after fixes.
+    The scan runs in the background (large drawings take over 3 minutes). If it is not
+    done within about 2 minutes this returns {"status": "running"}; call
+    opc_connect_result() to collect the plan."""
+    doc()       # refuses if not connected / expired
+    th = OPC_JOB.get("thread")
+    if th is not None and th.is_alive():
+        return _opc_job_reply(OPC_JOB_WAIT)
+    OPC_JOB.clear()
+    OPC_JOB.update(started=time.time())
+    th = threading.Thread(target=_opc_job_main, args=(current_only,), daemon=True)
+    OPC_JOB["thread"] = th
+    th.start()
+    return _opc_job_reply(OPC_JOB_WAIT)
+
+
+@mcp.tool()
+@logged
+def opc_connect_result(wait_seconds: int = 120) -> str:
+    """Collect the result of the background opc_connect scan (waits up to wait_seconds, max 150).
+    Returns the plan and summary when finished, or {"status": "running"} to call again."""
+    return _opc_job_reply(wait_seconds)
+
+
+def _opc_connect_impl(current_only=True):
     cfg = opc_config()
     d = doc()
     FORCED.clear()
