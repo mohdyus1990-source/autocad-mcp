@@ -2440,10 +2440,24 @@ def _opc_job_reply(wait):
     return "No OPC connect job is running. Call opc_connect()."
 
 
-def _opc_job_main(current_only):
+def _opc_job_start(fn, *args):
+    """Start fn(*args) as the background OPC job (or join the one already running) and reply."""
+    doc()       # refuses if not connected / expired
+    th = OPC_JOB.get("thread")
+    if th is not None and th.is_alive():
+        return _opc_job_reply(OPC_JOB_WAIT)
+    OPC_JOB.clear()
+    OPC_JOB.update(started=time.time())
+    th = threading.Thread(target=_opc_job_main, args=(fn,) + args, daemon=True)
+    OPC_JOB["thread"] = th
+    th.start()
+    return _opc_job_reply(OPC_JOB_WAIT)
+
+
+def _opc_job_main(fn, *args):
     pythoncom.CoInitialize()
     try:
-        OPC_JOB["result"] = _opc_connect_impl(current_only)
+        OPC_JOB["result"] = fn(*args)
     except Exception as err:
         log(f"  ERROR opc_connect job: {err}")
         OPC_JOB["error"] = str(err)
@@ -2462,16 +2476,23 @@ def opc_connect(current_only: bool = True) -> str:
     The scan runs in the background (large drawings take over 3 minutes). If it is not
     done within about 2 minutes this returns {"status": "running"}; call
     opc_connect_result() to collect the plan."""
-    doc()       # refuses if not connected / expired
-    th = OPC_JOB.get("thread")
-    if th is not None and th.is_alive():
-        return _opc_job_reply(OPC_JOB_WAIT)
-    OPC_JOB.clear()
-    OPC_JOB.update(started=time.time())
-    th = threading.Thread(target=_opc_job_main, args=(current_only,), daemon=True)
-    OPC_JOB["thread"] = th
-    th.start()
-    return _opc_job_reply(OPC_JOB_WAIT)
+    return _opc_job_start(_opc_connect_impl, current_only)
+
+
+def _opc_review_impl(max_items=80, current_only=True):
+    cfg = opc_config()
+    return json.dumps(_review_run(cfg, doc(), max_items, current_only), indent=1, default=str)
+
+
+@mcp.tool()
+@logged
+def opc_review_pairs(max_items: int = 80, current_only: bool = True) -> str:
+    """Interactive per-sheet OPC review for the Low-confidence / ambiguous pairs. For each sheet the user
+    sees a summary box, then the OPCs with issues circled RED and their partners on other sheets circled
+    GREEN (temporary markers, removed afterwards), and clicks Accept / Skip / Cancel. Only accepted
+    pairs and fixes go into one dry-run plan; then call preview_and_approve(plan_id).
+    Runs in the background because it waits on the user; call opc_connect_result() until it finishes."""
+    return _opc_job_start(_opc_review_impl, max_items, current_only)
 
 
 @mcp.tool()
