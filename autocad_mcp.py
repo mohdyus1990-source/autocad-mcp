@@ -28,6 +28,13 @@
 #     Ledger of used numbers (no reuse of retired numbers). Scans all open drawings.
 #   - v1.2: OPC line trace - arrow toward the drawing = IN, away = OUT; IN pairs with OUT; blank or
 #     wrong left-cell sheet numbers worked out when only one sheet fits; missing lines flagged.
+#   - v1.7: opc_connect is a one-shot pass that numbers EVERY OPC (matched pairs incl. doubtful ones, plus a
+#     provisional number for the rest), green = OK / red = doubtful, pop-up with OK / flagged counts and the change
+#     since the previous run (iterate: edit the reds, run again). Runs as a background job (opc_connect_result)
+#     so large drawings do not hit the client's tool timeout. The per-sheet circling review tool was removed.
+#     Drawing numbers (left half): sheet numbers come from the title block, else from the text written in model
+#     space just below each drawing (sheet_number_regex / model_sheet_band); blank left halves are filled from
+#     them - best-scoring drawing when several fit (planned, red until confirmed).
 #   - v1.6: opc_connect runs one whole-set status pass: connector-number attributes are colored green/red,
 #     one modeless summary stays beside AutoCAD, and reruns report new/resolved issues. Sheet order is suggestion only.
 #   - v1.1.1: P&ID off-page connector (OPC) numbering on ALL layouts of one drawing:
@@ -55,9 +62,11 @@ Never use Desktop Commander, a shell, PowerShell, Python/LISP scripts, SendComma
 access to read or change a drawing - that bypasses the user's MCP Allow, dry run, Keep/Undo and
 privacy gates. If no AutoCAD-MCP tool can do a step, tell the user what is missing and stop; do not
 work around it.
-P&ID off-page connectors: opc_connect performs one whole-set scan, proposes all confident connector numbers in one dry-run,
-colors the CONNECTOR_ID number attributes green/red through the approval plan, and opens a modeless status summary. The user
-moves through sheets manually; rerun opc_connect after fixes. opc_review is kept as an alias for this pass. opc_show(handle)
+P&ID off-page connectors: opc_connect performs one whole-set scan and numbers EVERY OPC in one dry-run (none left blank),
+colors the CONNECTOR_ID number attributes green (OK) / red (doubtful) through the approval plan, and shows how many are OK and
+flagged in a pop-up and a modeless status window. It runs in the background: if it returns status running, call
+opc_connect_result(). The user reviews and edits the red OPCs, then rerun opc_connect - each run is an iteration and reports
+what was resolved. opc_review is kept as an alias for this pass. opc_show(handle)
 points to any OPC when you mention one. For any request to verify, check, validate, audit or inspect OPCs, RUN opc_verify
 (do not only describe the checks) and report
 every issue with its severity and the PASS / PASS WITH WARNINGS / FAIL result.
@@ -1112,7 +1121,9 @@ OPC_DEFAULTS = {
     "number_format": "02",                           # 01, 02 ...
     "preserve_existing": True,
     "reuse_retired_numbers": False,
-    "apply_drawing_suggestions": True,               # plan the left half when exactly one drawing fits (approval needed)
+    "apply_drawing_suggestions": True,               # plan the left half (approval needed); best guess when several drawings fit
+    "sheet_number_regex": "[A-Z]{1,4}-?\\d{1,4}[A-Z]?(?:-[A-Z0-9]{1,3})?",   # a drawing number written in model space
+    "model_sheet_band": 4.0,                         # look this far below a drawing (model units) for its number
     "equipment_regex": "\\b[A-Z]{1,4}-\\d{2,5}[A-Z]?\\b",     # tag at the far end of a pipe run, e.g. T-1050
     "trace_gap": 1.0,                                # jump gaps up to this (valves, flanges) when following a pipe
     "trace_tag_radius": 1.5,                         # a line-number text this close to the traced pipe counts
@@ -1348,12 +1359,38 @@ def _pick_text(lay, texts):
     return no, (f"{len(texts)} texts stacked at the sheet-number spot: {', '.join(texts)} - used {no}" if others else None)
 
 
-def _layout_sheets(d, cfg, notes, ask=True):
+def _model_text_below(ex, wins, cfg, prefixes=None):
+    """Sheet number written in model space just below a drawing (the area a viewport shows).
+    ex = the model-space geometry / text export; wins = the viewport windows (x1, y1, x2, y2).
+    -> the nearest text under any window that looks like a drawing number, or None."""
+    if not ex or not wins:
+        return None
+    rx = re.compile(cfg.get("sheet_number_regex") or r"$^", re.I)
+    pre = re.compile(r"^(?:DWG|DRAWING|SHEET)\s*(?:NO\.?|NUMBER|#)?\s*[:.]?\s*", re.I)
+    best = None
+    for (x1, y1, x2, y2) in wins:
+        band = max(float(cfg.get("model_sheet_band", 4.0)), 0.35 * (y2 - y1))
+        for gx in range(int(x1 // 5) - 1, int(x2 // 5) + 2):
+            for gy in range(int((y1 - band) // 5) - 1, int(y1 // 5) + 2):
+                for tx, ty, t in ex["texts"].get((gx, gy), ()):
+                    if not (x1 <= tx <= x2 and y1 - band <= ty <= y1 + 0.5): continue
+                    s = pre.sub("", re.sub(r"\\[A-Za-z][^;]*;|[{}]", "", t).strip()).strip()
+                    if not rx.fullmatch(s): continue
+                    if prefixes and (re.match(r"[A-Za-z]+", s) or re.match(r"", s)).group().upper() not in prefixes: continue
+                    dist = abs(ty - y1)
+                    if best is None or dist < best[0]: best = (dist, s)
+    return best[1] if best else None
+
+
+def _layout_sheets(d, cfg, notes, ask=True, ex=None):
     """One entry per paper-space layout: sheet number, model-space windows its viewports show,
     and OPCs placed directly on the layout."""
     tags = [t.upper() for t in cfg["title_block_tags"]]
     opc = {b.upper() for b in cfg["opc_blocks"]}
     out, views = [], _vp_views(d)
+    # letters of the layout names (PD, FD, MF ...): a model-space text must start with one of them to count as a sheet number
+    prefixes = {m.group().upper() for L in d.Layouts if L.Name != "Model"
+                for m in [re.match(r"[A-Za-z]+(?=-?\d)", L.Name.strip())] if m}
     if views is None:
         notes.append(f"{d.Name}: viewports could not be read (make it the active drawing)")
     for lay in sorted(d.Layouts, key=lambda L: L.TabOrder):
@@ -1388,6 +1425,9 @@ def _layout_sheets(d, cfg, notes, ask=True):
             if stack: notes.append(f"{lay.Name}: {stack}")
             ln = lay.Name.strip().upper()
             aliases |= {t.upper() for t in texts if t.upper().startswith(ln)}
+        if not no and wins:             # no title-block number: the number written under the drawing in model space
+            no = _model_text_below(ex, wins, cfg, prefixes)
+            if no: src = "model-space text below the drawing"
         if not no and not wins and not paper_opcs:
             continue                    # empty / cover layout without a sheet: ignore
         if not no and ask:
@@ -1552,8 +1592,11 @@ def _norm_line(v):
 def _scan_doc(d, cfg, ask, notes, is_active):
     """One open drawing -> list of sheet dicts; OPCs placed on their sheet with IN/OUT, pipe, line number."""
     out = []
+    ex = None
     if is_active:
-        lays = _layout_sheets(d, cfg, notes, ask)
+        ex = _line_ends(d)              # model-space pipes + texts: also used to read numbers written under each drawing
+        if ex is None: notes.append(f"{d.Name}: pipe ends / line numbers could not be read")
+        lays = _layout_sheets(d, cfg, notes, ask, ex)
     else:
         lays = []
         tags = [t.upper() for t in cfg["title_block_tags"]]
@@ -1577,10 +1620,6 @@ def _scan_doc(d, cfg, ask, notes, is_active):
         single = True
     elif not is_active:
         single = True                                   # one sheet layout: all model OPCs belong to it
-    ex = None
-    if is_active:
-        ex = _line_ends(d)
-        if ex is None: notes.append(f"{d.Name}: pipe ends / line numbers could not be read")
     rx = re.compile(cfg.get("line_number_regex") or r"$^")
     sheets = [dict(L, doc=d.FullName, opcs=list(L["paper_opcs"])) for L in lays]
     off = []
@@ -1849,11 +1888,43 @@ def _analyse(sheets, off, dup, cfg, ledger):
         for o in sheets[s]["opcs"]:
             if o["status"] in ("Orphan",) and o["target"] in sheets:
                 loose.setdefault((o["target"], s, o["io"]), []).append(o)
+    def _plan_ref(o, s, t, y, conf, why):
+        """Left half <- drawing t, paired with partner y (one plan line per OPC; the pair is numbered below)."""
+        o["target_new"] = form(t)
+        sheet_props.append({"sheet": s, "doc": o["doc"], "handle": o["handle"], "tag": cfg["sheet_tag"].upper(),
+                            "index": 0, "what": "sheet", "old": o["target_raw"], "new": form(t),
+                            "referenced": form(t), "line_no": o["line_no"], "conf": conf,
+                            "reason": why[0], "display_old": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}",
+                            "display_new": f"{form(t)} | {o['connector'] or '--'}"})
+        _iss(issues, "WARNING", o, "referenced drawing worked out from the trace - in the plan for your approval"
+             if conf != "Low" else "referenced drawing is a best guess - check it", form(t), o["target_raw"] or "blank",
+             "Check it in the preview; Keep or Undo." if conf != "Low" else "Several drawings fit; this one scored best. Check it.")
+        o["target"] = t
+        pa = {"a": s, "x": o, "b": t, "y": y} if s < t else {"a": t, "x": y, "b": s, "y": o}
+        pa.update(conf=conf, why=why + ["only unmatched partner" if conf != "Low" else "best guess among several drawings"], num=None)
+        pairs.append(pa)
+        issues[:] = [i for i in issues if not (i["handle"] == y["handle"] and i["issue"].startswith("one-sided connector"))]
+        for q, r in ((o, y), (y, o)):
+            q["status"], q["conf"], q["partner"] = "Matched", conf, r["handle"]
     for s in names:
         for o in sheets[s]["opcs"]:
             if o["target"] in sheets and o["target"] != s: continue
             want = "IN" if o["io"] == "OUT" else "OUT"
             cands = sorted({t for (back, t, io), l in loose.items() if back == s and io == want and l})
+            if len(cands) > 1 and o["io"] != "?" and apply_dwg:
+                # several drawings have an unmatched line back to this one: take the best-scoring partner
+                # (line number, description, equipment, pipe layer); a guess is planned but stays red
+                best = None
+                for t in cands:
+                    for y in loose[(s, t, want)]:
+                        ev = _evidence(o, y)
+                        if ev is not None and (best is None or ev[0] > best[0]): best = (ev[0], ev[1], t, y)
+                if best:
+                    sc, ev_why, t, y = best
+                    loose[(s, t, want)].remove(y)
+                    _plan_ref(o, s, t, y, "Medium" if sc >= 3 else "Low",
+                              [f"drawing no. chosen among {', '.join(cands)}: " + "; ".join(ev_why)])
+                    continue
             if len(cands) == 1 and o["io"] != "?":
                 t = cands[0]
                 if not apply_dwg:
@@ -1877,6 +1948,7 @@ def _analyse(sheets, off, dup, cfg, ledger):
                     pa = {"a": s, "x": o2, "b": t, "y": y} if s < t else {"a": t, "x": y, "b": s, "y": o2}
                     pa.update(conf="High", why=why + ["only unmatched partner"], num=None)
                     pairs.append(pa)
+                    issues[:] = [i for i in issues if not (i["handle"] == y["handle"] and i["issue"].startswith("one-sided connector"))]
                     for q, r in ((o2, y), (y, o2)):
                         q["status"], q["conf"], q["partner"] = "Matched", "High", r["handle"]
                 else:
@@ -1916,6 +1988,7 @@ def _analyse(sheets, off, dup, cfg, ledger):
     groups = {}
     for p in pairs: groups.setdefault(key(p), []).append(p)
     retired_all = {k: set(v) for k, v in ledger.items()}
+    scope_taken = {}
     for k, plist in groups.items():
         lk = "|".join(k) if isinstance(k, tuple) else k
         # existing numbers: valid = both ends equal (or one end blank) and not used twice in the scope
@@ -1944,17 +2017,20 @@ def _analyse(sheets, off, dup, cfg, ledger):
                 if _num_ok(o["connector"]) and (scope != "sheet_pair" or o["target"] in k):
                     taken.add(int(o["connector"]))
         retired = set() if cfg.get("reuse_retired_numbers") else (retired_all.get(lk, set()) - taken)
-        new = [p for p in plist if p.get("state") is None and p.get("existing") is None and p["conf"] != "Low"]
+        # v1.7: every matched pair is numbered, also the doubtful (Low) ones - those are colored red afterwards
+        new = [p for p in plist if p.get("state") is None and p.get("existing") is None]
         new.sort(key=lambda p: (p["b"], p["x"]["line_no"] or "~", -p["x"]["y"], p["x"]["x"]))
         n = 1
         for p in new:
             while n in taken or n in retired: n += 1
             p["num"], p["state"] = n, "new"; taken.add(n)
+        scope_taken[k] = taken
         for p in plist:
             if p.get("state") is None and p.get("existing") is not None:
                 p["num"], p["state"] = p["existing"], "kept"
             if p.get("num") is None: continue
             for o, other in ((p["x"], p["b"]), (p["y"], p["a"])):
+                o["planned_connector"] = fmt(p["num"])
                 if o["connector"] != fmt(p["num"]):
                     props.append({"sheet": o["sheet"], "doc": o["doc"], "handle": o["handle"], "tag": cfg["connector_tag"].upper(),
                                   "index": 0, "what": "connector", "old": o["connector"], "new": fmt(p["num"]),
@@ -1965,6 +2041,42 @@ def _analyse(sheets, off, dup, cfg, ledger):
             if p["state"] in ("new", "kept") and p["conf"] != "Low":
                 for o in (p["x"], p["y"]):
                     if o["status"] == "Matched": o["status"] = "Valid" if o["connector"] == fmt(p["num"]) else "To number"
+    # v1.7: no OPC stays blank. Anything still without a number (one-sided, ambiguous direction, unknown or
+    # missing drawing) gets the next free provisional number in its scope; these stay red until you fix them.
+    def _free_numbers(s, o):
+        t = o["target"]
+        if t in sheets and t != s:
+            k = (min(s, t), max(s, t)) if scope == "sheet_pair" else "ALL"
+            lk = "|".join(k) if isinstance(k, tuple) else k
+            if k not in scope_taken:
+                tk = set()
+                for ss in ([k[0], k[1]] if isinstance(k, tuple) else names):
+                    for q in sheets[ss]["opcs"]:
+                        if _num_ok(q["connector"]) and (scope != "sheet_pair" or q["target"] in k):
+                            tk.add(int(q["connector"]))
+                scope_taken[k] = tk
+            retired = set() if cfg.get("reuse_retired_numbers") else (retired_all.get(lk, set()) - scope_taken[k])
+            return scope_taken[k], retired
+        k = ("UNREF", s, (o["target_raw"] or "").strip().upper())
+        if k not in scope_taken:
+            scope_taken[k] = {int(q["connector"]) for q in sheets[s]["opcs"]
+                              if _num_ok(q["connector"]) and (q["target_raw"] or "").strip().upper() == k[2]}
+        return scope_taken[k], set()
+    for s in names:
+        if sheets[s].get("skipped"): continue
+        for o in sorted(sheets[s]["opcs"], key=lambda q: (-q["y"], q["x"])):
+            if o.get("planned_connector") or (o["connector"] or "").strip(): continue
+            tk, retired = _free_numbers(s, o)
+            n = 1
+            while n in tk or n in retired: n += 1
+            tk.add(n)
+            o["planned_connector"] = fmt(n)
+            props.append({"sheet": s, "doc": o["doc"], "handle": o["handle"], "tag": cfg["connector_tag"].upper(),
+                          "index": 0, "what": "connector", "old": o["connector"], "new": fmt(n),
+                          "referenced": o["target_raw"], "line_no": o["line_no"], "conf": "Low",
+                          "reason": f"no confirmed partner ({o['status']}) - provisional number, please review",
+                          "display_old": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}",
+                          "display_new": f"{o.get('target_new') or o['target_raw'] or '--'} | {fmt(n)}"})
     for q in sheet_props:                 # one plan line per OPC: drawing no. and connector no. together
         c = next((x for x in props if x["handle"] == q["handle"]), None)
         if c: q["display_new"] = c["display_new"]
@@ -2210,19 +2322,54 @@ def _opc_issue_diff(d, issues):
         "resolved_issues": [previous_labels.get(k, k) for k in sorted(resolved_keys)][:80],
     }
     try:
+        try:
+            with open(_opc_status_history_path(d), encoding="utf-8") as f: runs = json.load(f).get("runs", [])
+        except Exception:
+            runs = []
         os.makedirs(os.path.dirname(_opc_status_history_path(d)), exist_ok=True)
         with open(_opc_status_history_path(d), "w", encoding="utf-8") as f:
             json.dump({"updated": datetime.datetime.now().isoformat(),
-                       "keys": sorted(current), "labels": current}, f, indent=1)
+                       "keys": sorted(current), "labels": current, "runs": runs}, f, indent=1)
     except OSError:
         pass
     return diff
 
 
 def _opc_status_color(o, bad_handles):
+    """Green = OK: a confirmed pair (High / Medium) with a number and no error or warning on it.
+    Red = doubtful: provisional number, ambiguous / one-sided / conflicting, or any issue listed on it.
+    The number counts whether it is already in the drawing or planned in this same pass."""
+    num = o.get("planned_connector") or o.get("connector", "")
+    confirmed = o.get("status") == "Valid" or (o.get("status") == "To number" and o.get("conf") in ("High", "Medium"))
     return (OPC_STATUS_GREEN
-            if o.get("status") == "Valid" and _num_ok(o.get("connector", "")) and
-            o.get("handle") not in bad_handles else OPC_STATUS_RED)
+            if confirmed and _num_ok(num) and o.get("handle") not in bad_handles else OPC_STATUS_RED)
+
+
+def _opc_run_counts(d, ok, flagged, total):
+    """Record this run's green / red counts (kept beside the issue history) and return the previous run's."""
+    path = _opc_status_history_path(d)
+    try:
+        with open(path, encoding="utf-8") as f: hist = json.load(f)
+    except Exception:
+        hist = {}
+    runs = hist.get("runs", [])
+    prev = runs[-1] if runs else None
+    run = {"run": (prev["run"] + 1) if prev else 1, "time": datetime.datetime.now().isoformat(timespec="seconds"),
+           "ok": ok, "flagged": flagged, "total": total}
+    runs.append(run)
+    hist["runs"] = runs[-50:]
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f: json.dump(hist, f, indent=1)
+    except OSError:
+        pass
+    return run, prev
+
+
+def _opc_popup(text, title="AutoCAD-MCP - OPC pass"):
+    """Non-blocking message box (own thread) so the tool can return while it is on screen."""
+    threading.Thread(target=lambda: ctypes.windll.user32.MessageBoxW(0, text, title, 0x40 | 0x1000 | 0x40000),
+                     daemon=True).start()
 
 
 def _opc_status_ops(d, sheets, off, issues, cfg):
@@ -2259,6 +2406,75 @@ def _opc_status_ops(d, sheets, off, issues, cfg):
     return ops
 
 
+def _chat_summary(sheets, issues, mine, run, prev, diff, sug, n_ok, n_flag, bad, flow):
+    """Plain-language summary of one opc_connect pass: what to tell the user in chat."""
+    allo = sum(len(S.get("opcs", [])) for S in sheets.values())
+    L = [f"OPC PASS - RUN {run['run']}", "",
+         f"{allo} OPCs checked: {n_ok} OK (green), {n_flag} flagged (red).",
+         "Green = confirmed pair on both ends, no issue. Red = doubtful: provisional number, best-guess drawing, "
+         "one-sided, ambiguous, or an issue on it."]
+    if prev:
+        L.append(f"Previous run {prev['run']}: {prev['ok']} OK / {prev['flagged']} flagged -> now {n_ok} / {n_flag} "
+                 f"({n_flag - prev['flagged']:+d} flagged). Issues resolved {diff['resolved_issue_count']}, new {diff['new_issue_count']}.")
+    nconn = sum(1 for q in mine if q["what"] == "connector")
+    sh_ok = [q for q in mine if q["what"] == "sheet" and q["conf"] in ("High", "Medium")]
+    sh_guess = [q for q in mine if q["what"] == "sheet" and q["conf"] == "Low"]
+    prov = sum(1 for q in mine if q["what"] == "connector" and "provisional" in q.get("reason", ""))
+    L += ["", "WHAT THE PLAN WRITES (only after you click Keep):",
+          f"- {nconn} connector numbers ({prov} of them provisional, for OPCs with no confirmed partner).",
+          f"- {len(sh_ok)} drawing numbers worked out from the trace, {len(sh_guess)} best guesses (red until you confirm)."]
+    for q in sh_guess[:12]:
+        L.append(f"    guess: {q['sheet']} {q['handle']} -> {q['new']}  ({q['reason'][:70]})")
+    blank = [o for S in sheets.values() for o in S.get("opcs", []) if not (o.get("target_raw") or "").strip() and not o.get("target_new")]
+    if blank:
+        by = {}
+        for o in blank: by.setdefault(o["sheet"], []).append(o["handle"])
+        L.append(f"- {len(blank)} OPCs still have NO drawing number (no other sheet points back to them): "
+                 + "; ".join(f"{k}: {', '.join(v[:6])}{'...' if len(v) > 6 else ''}" for k, v in sorted(by.items())))
+    cats = [("referenced drawing number missing", "left half (drawing number) blank"),
+            ("one-sided connector", "one-sided: no matching OPC on the other drawing"),
+            ("ambiguous match", "ambiguous: several equally likely partners"),
+            ("best guess", "drawing number is a best guess"),
+            ("both ends say", "arrow direction: both ends say IN (or OUT)"),
+            ("connector numbers differ", "existing numbers differ at the two ends"),
+            ("used", "same connector number used more than once"),
+            ("line numbers differ", "line numbers differ between the two ends"),
+            ("references its own drawing", "OPC points to its own drawing"),
+            ("looks wrong", "drawing number looks wrong (suggested: change it)"),
+            ("not among the scanned", "references a drawing that is not in this file")]
+    cnt = {}
+    for i in issues:
+        if i.get("severity") not in ("ERROR", "WARNING"): continue
+        for key, label in cats:
+            if key in i.get("issue", ""):
+                cnt.setdefault(label, set()).add(i.get("handle") or i.get("issue")); break
+    if cnt:
+        L += ["", "WHY OPCs ARE FLAGGED (OPCs per reason):"]
+        L += [f"- {len(v)}  {k}" for k, v in sorted(cnt.items(), key=lambda kv: -len(kv[1]))]
+    L += ["", "PER SHEET (OPCs / OK / flagged):"]
+    for name, S in sorted(sheets.items()):
+        ops = S.get("opcs", [])
+        if not ops: continue
+        g = sum(_opc_status_color(o, bad) == OPC_STATUS_GREEN for o in ops)
+        L.append(f"- {name}: {len(ops)} / {g} / {len(ops) - g}")
+    if sug:
+        L += ["", f"EXISTING NUMBERS KEPT - {len(sug)} review suggestion(s), nothing changed:"]
+        L += [f"- {_opc_issue_label(i)} -> {i.get('action', '')}" for i in sug[:15]]
+        if len(sug) > 15: L.append(f"- ... {len(sug) - 15} more in the status window / Excel report")
+    if flow:
+        L += ["", "SHEET FLOW (suggestion only): " + "; ".join(f"{f['series']}: {' -> '.join(f['suggested'])}" for f in flow)]
+    L += ["", "NEXT: click Keep on the preview, review and edit the red OPCs in AutoCAD, then run the pass again "
+              "- it will report how many were resolved."]
+    return "\n".join(L)
+
+
+def _existing_suggestions(sheets, issues):
+    """Issues on OPCs that ALREADY carried a connector number when scanned. Their numbers are kept as they are;
+    these lines are advice only (never written to the drawing)."""
+    have = {o["handle"] for S in sheets.values() for o in S.get("opcs", []) if _num_ok(o.get("connector", ""))}
+    return [i for i in issues if i.get("severity") in ("ERROR", "WARNING") and i.get("handle") in have]
+
+
 def _opc_status_text(sheets, pairs, issues, mine, flow, diff):
     bad = {str(i.get("handle")) for i in issues
            if i.get("severity") in ("ERROR", "WARNING") and i.get("handle")}
@@ -2282,6 +2498,12 @@ def _opc_status_text(sheets, pairs, issues, mine, flow, diff):
         rows += [f"  {q['sheet']} {q['handle']}: {q['display_old']} -> {q['display_new']}" for q in mine[:20]]
         if len(mine) > 20:
             rows.append(f"  ... {len(mine) - 20} more in the plan")
+    sug = _existing_suggestions(sheets, issues)
+    if sug:
+        rows += ["", f"Existing numbers - review suggestions, NOT changed ({len(sug)}):"]
+        rows += [f"  {_opc_issue_label(i)}  ->  {i.get('action', '')}" for i in sug[:40]]
+        if len(sug) > 40:
+            rows.append(f"  ... {len(sug) - 40} more; see the Excel report")
     active = [i for i in issues if i.get("severity") in ("ERROR", "WARNING")]
     if active:
         rows += ["", f"Potential OPCs needing attention ({len(active)}):"]
@@ -2440,10 +2662,24 @@ def _opc_job_reply(wait):
     return "No OPC connect job is running. Call opc_connect()."
 
 
-def _opc_job_main(current_only):
+def _opc_job_start(fn, *args):
+    """Start fn(*args) as the background OPC job (or join the one already running) and reply."""
+    doc()       # refuses if not connected / expired
+    th = OPC_JOB.get("thread")
+    if th is not None and th.is_alive():
+        return _opc_job_reply(OPC_JOB_WAIT)
+    OPC_JOB.clear()
+    OPC_JOB.update(started=time.time())
+    th = threading.Thread(target=_opc_job_main, args=(fn,) + args, daemon=True)
+    OPC_JOB["thread"] = th
+    th.start()
+    return _opc_job_reply(OPC_JOB_WAIT)
+
+
+def _opc_job_main(fn, *args):
     pythoncom.CoInitialize()
     try:
-        OPC_JOB["result"] = _opc_connect_impl(current_only)
+        OPC_JOB["result"] = fn(*args)
     except Exception as err:
         log(f"  ERROR opc_connect job: {err}")
         OPC_JOB["error"] = str(err)
@@ -2454,24 +2690,16 @@ def _opc_job_main(current_only):
 @mcp.tool()
 @logged
 def opc_connect(current_only: bool = True) -> str:
-    """P&ID OPC whole-set pass: analyze, propose all confident numbers in one dry run,
-    color the CONNECTOR_ID number attributes green/red, and show a modeless summary.
-    The user moves through sheets manually. Existing valid numbers are kept; ambiguous,
-    one-sided, duplicate and conflicting connectors remain red and are reported. Run
-    preview_and_approve(plan_id) once, then rerun opc_connect after fixes.
+    """P&ID OPC one-shot pass (v1.7): assigns a connector number to EVERY OPC in one dry-run plan (no OPC is
+    left blank), colors each CONNECTOR_ID green = OK (confirmed pair, no issue) or red = doubtful (provisional,
+    ambiguous, one-sided, or any issue), and shows how many are OK / flagged in a pop-up and the status window,
+    with the change since the previous run. Existing valid numbers are kept. Run preview_and_approve(plan_id) once;
+    the user then reviews and edits the red OPCs in AutoCAD and runs opc_connect again - each run is one iteration.
     The scan runs in the background (large drawings take over 3 minutes). If it is not
     done within about 2 minutes this returns {"status": "running"}; call
-    opc_connect_result() to collect the plan."""
-    doc()       # refuses if not connected / expired
-    th = OPC_JOB.get("thread")
-    if th is not None and th.is_alive():
-        return _opc_job_reply(OPC_JOB_WAIT)
-    OPC_JOB.clear()
-    OPC_JOB.update(started=time.time())
-    th = threading.Thread(target=_opc_job_main, args=(current_only,), daemon=True)
-    OPC_JOB["thread"] = th
-    th.start()
-    return _opc_job_reply(OPC_JOB_WAIT)
+    opc_connect_result() to collect the plan. ALWAYS show the user the returned chat_summary text in chat
+    (it is written to be self-explanatory), then preview_and_approve(plan_id) right away (plans expire in 5 minutes)."""
+    return _opc_job_start(_opc_connect_impl, current_only)
 
 
 @mcp.tool()
@@ -2495,16 +2723,43 @@ def _opc_connect_impl(current_only=True):
     diff = _opc_issue_diff(d, issues)
     flow = _flow_order(sheets, pairs)
     color_ops = _opc_status_ops(d, sheets, off, issues, cfg)
-    mine = [q for q in props if same_path(q["doc"], d.FullName) and q["conf"] in ("High", "Medium") and not q.get("review_only")]
-    _show_opc_status("AutoCAD-MCP - OPC status", _opc_status_text(sheets, pairs, issues, mine, flow, diff))
+    # v1.7: ONE pass assigns every OPC (High, Medium and Low alike); only rewrites of an existing drawing number
+    # (review_only) are left out. Green = OK, red = doubtful; no suggestion / circling step.
+    mine = [q for q in props if same_path(q["doc"], d.FullName) and not q.get("review_only")]
+    bad = {str(i.get("handle")) for i in issues if i.get("severity") in ("ERROR", "WARNING") and i.get("handle")}
+    allo = [o for S in sheets.values() for o in S.get("opcs", [])]
+    n_ok = sum(_opc_status_color(o, bad) == OPC_STATUS_GREEN for o in allo)
+    n_flag = len(allo) - n_ok
+    run, prev = _opc_run_counts(d, n_ok, n_flag, len(allo))
+    head = [f"RUN {run['run']}:  {len(allo)} OPCs  |  OK (green) {n_ok}  |  FLAGGED (red) {n_flag}"]
+    if prev:
+        head.append(f"Previous run {prev['run']}: OK {prev['ok']}, flagged {prev['flagged']}  ->  "
+                    f"flagged {n_flag - prev['flagged']:+d}, issues resolved {diff['resolved_issue_count']}, "
+                    f"new {diff['new_issue_count']}")
+    head += ["Counts assume the plan is kept. Red = doubtful (provisional number, one-sided, ambiguous or an issue on it).",
+             "Next: Keep the plan, review and edit the red ones in AutoCAD, then run opc_connect again.", ""]
+    _show_opc_status("AutoCAD-MCP - OPC status",
+                     "\n".join(head) + _opc_status_text(sheets, pairs, issues, mine, flow, diff))
+    sug = _existing_suggestions(sheets, issues)
+    _opc_popup("\n".join(head[:2]) + f"\n\nPlanned changes: {len(mine)} numbers / drawing references"
+               + (f"\nExisting numbers kept: {len(sug)} review suggestion(s) listed in the status window (not changed)" if sug else "")
+               + "\n\nNext: click Keep on the preview, review and edit the red OPCs, then run the pass again.")
     OPC_LAST.clear()
     rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC whole-set status",
-                     {"next": "preview_and_approve(plan_id) once; move through sheets in AutoCAD; rerun opc_connect after fixes",
+                     {"summary": {"run": run["run"], "total": len(allo), "ok_green": n_ok, "flagged_red": n_flag,
+                                  "previous_run": prev},
+                      "existing_number_suggestions": [f"{_opc_issue_label(i)} -> {i.get('action', '')}" for i in sug[:60]],
+                      "next": "preview_and_approve(plan_id) once; review and edit the red OPCs in AutoCAD; rerun opc_connect",
                       "status_view": "modeless OPC status window is open",
                       "new_issue_count": diff["new_issue_count"],
                       "resolved_issue_count": diff["resolved_issue_count"]},
                      color_ops=color_ops)
-    return json.dumps(rep, indent=1)
+    # lean result: the full issue list stays in the Excel report; the chat summary is what to show the user
+    lean = {"chat_summary": _chat_summary(sheets, issues, mine, run, prev, diff, sug, n_ok, n_flag, bad, flow)}
+    for k in ("summary", "result", "confidence", "errors", "warnings", "information", "connections_matched",
+              "change_log_saved", "existing_number_suggestions", "next", "plan"):
+        if k in rep: lean[k] = rep[k]
+    return json.dumps(lean, indent=1)
 
 
 def _suggest(p):
