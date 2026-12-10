@@ -32,6 +32,9 @@
 #     provisional number for the rest), green = OK / red = doubtful, pop-up with OK / flagged counts and the change
 #     since the previous run (iterate: edit the reds, run again). Runs as a background job (opc_connect_result)
 #     so large drawings do not hit the client's tool timeout. The per-sheet circling review tool was removed.
+#     Drawing numbers (left half): sheet numbers come from the title block, else from the text written in model
+#     space just below each drawing (sheet_number_regex / model_sheet_band); blank left halves are filled from
+#     them - best-scoring drawing when several fit (planned, red until confirmed).
 #   - v1.6: opc_connect runs one whole-set status pass: connector-number attributes are colored green/red,
 #     one modeless summary stays beside AutoCAD, and reruns report new/resolved issues. Sheet order is suggestion only.
 #   - v1.1.1: P&ID off-page connector (OPC) numbering on ALL layouts of one drawing:
@@ -1118,7 +1121,9 @@ OPC_DEFAULTS = {
     "number_format": "02",                           # 01, 02 ...
     "preserve_existing": True,
     "reuse_retired_numbers": False,
-    "apply_drawing_suggestions": True,               # plan the left half when exactly one drawing fits (approval needed)
+    "apply_drawing_suggestions": True,               # plan the left half (approval needed); best guess when several drawings fit
+    "sheet_number_regex": "[A-Z]{1,4}-?\\d{1,4}[A-Z]?(?:-[A-Z0-9]{1,3})?",   # a drawing number written in model space
+    "model_sheet_band": 4.0,                         # look this far below a drawing (model units) for its number
     "equipment_regex": "\\b[A-Z]{1,4}-\\d{2,5}[A-Z]?\\b",     # tag at the far end of a pipe run, e.g. T-1050
     "trace_gap": 1.0,                                # jump gaps up to this (valves, flanges) when following a pipe
     "trace_tag_radius": 1.5,                         # a line-number text this close to the traced pipe counts
@@ -1354,12 +1359,38 @@ def _pick_text(lay, texts):
     return no, (f"{len(texts)} texts stacked at the sheet-number spot: {', '.join(texts)} - used {no}" if others else None)
 
 
-def _layout_sheets(d, cfg, notes, ask=True):
+def _model_text_below(ex, wins, cfg, prefixes=None):
+    """Sheet number written in model space just below a drawing (the area a viewport shows).
+    ex = the model-space geometry / text export; wins = the viewport windows (x1, y1, x2, y2).
+    -> the nearest text under any window that looks like a drawing number, or None."""
+    if not ex or not wins:
+        return None
+    rx = re.compile(cfg.get("sheet_number_regex") or r"$^", re.I)
+    pre = re.compile(r"^(?:DWG|DRAWING|SHEET)\s*(?:NO\.?|NUMBER|#)?\s*[:.]?\s*", re.I)
+    best = None
+    for (x1, y1, x2, y2) in wins:
+        band = max(float(cfg.get("model_sheet_band", 4.0)), 0.35 * (y2 - y1))
+        for gx in range(int(x1 // 5) - 1, int(x2 // 5) + 2):
+            for gy in range(int((y1 - band) // 5) - 1, int(y1 // 5) + 2):
+                for tx, ty, t in ex["texts"].get((gx, gy), ()):
+                    if not (x1 <= tx <= x2 and y1 - band <= ty <= y1 + 0.5): continue
+                    s = pre.sub("", re.sub(r"\\[A-Za-z][^;]*;|[{}]", "", t).strip()).strip()
+                    if not rx.fullmatch(s): continue
+                    if prefixes and (re.match(r"[A-Za-z]+", s) or re.match(r"", s)).group().upper() not in prefixes: continue
+                    dist = abs(ty - y1)
+                    if best is None or dist < best[0]: best = (dist, s)
+    return best[1] if best else None
+
+
+def _layout_sheets(d, cfg, notes, ask=True, ex=None):
     """One entry per paper-space layout: sheet number, model-space windows its viewports show,
     and OPCs placed directly on the layout."""
     tags = [t.upper() for t in cfg["title_block_tags"]]
     opc = {b.upper() for b in cfg["opc_blocks"]}
     out, views = [], _vp_views(d)
+    # letters of the layout names (PD, FD, MF ...): a model-space text must start with one of them to count as a sheet number
+    prefixes = {m.group().upper() for L in d.Layouts if L.Name != "Model"
+                for m in [re.match(r"[A-Za-z]+(?=-?\d)", L.Name.strip())] if m}
     if views is None:
         notes.append(f"{d.Name}: viewports could not be read (make it the active drawing)")
     for lay in sorted(d.Layouts, key=lambda L: L.TabOrder):
@@ -1394,6 +1425,9 @@ def _layout_sheets(d, cfg, notes, ask=True):
             if stack: notes.append(f"{lay.Name}: {stack}")
             ln = lay.Name.strip().upper()
             aliases |= {t.upper() for t in texts if t.upper().startswith(ln)}
+        if not no and wins:             # no title-block number: the number written under the drawing in model space
+            no = _model_text_below(ex, wins, cfg, prefixes)
+            if no: src = "model-space text below the drawing"
         if not no and not wins and not paper_opcs:
             continue                    # empty / cover layout without a sheet: ignore
         if not no and ask:
@@ -1558,8 +1592,11 @@ def _norm_line(v):
 def _scan_doc(d, cfg, ask, notes, is_active):
     """One open drawing -> list of sheet dicts; OPCs placed on their sheet with IN/OUT, pipe, line number."""
     out = []
+    ex = None
     if is_active:
-        lays = _layout_sheets(d, cfg, notes, ask)
+        ex = _line_ends(d)              # model-space pipes + texts: also used to read numbers written under each drawing
+        if ex is None: notes.append(f"{d.Name}: pipe ends / line numbers could not be read")
+        lays = _layout_sheets(d, cfg, notes, ask, ex)
     else:
         lays = []
         tags = [t.upper() for t in cfg["title_block_tags"]]
@@ -1583,10 +1620,6 @@ def _scan_doc(d, cfg, ask, notes, is_active):
         single = True
     elif not is_active:
         single = True                                   # one sheet layout: all model OPCs belong to it
-    ex = None
-    if is_active:
-        ex = _line_ends(d)
-        if ex is None: notes.append(f"{d.Name}: pipe ends / line numbers could not be read")
     rx = re.compile(cfg.get("line_number_regex") or r"$^")
     sheets = [dict(L, doc=d.FullName, opcs=list(L["paper_opcs"])) for L in lays]
     off = []
@@ -1855,11 +1888,43 @@ def _analyse(sheets, off, dup, cfg, ledger):
         for o in sheets[s]["opcs"]:
             if o["status"] in ("Orphan",) and o["target"] in sheets:
                 loose.setdefault((o["target"], s, o["io"]), []).append(o)
+    def _plan_ref(o, s, t, y, conf, why):
+        """Left half <- drawing t, paired with partner y (one plan line per OPC; the pair is numbered below)."""
+        o["target_new"] = form(t)
+        sheet_props.append({"sheet": s, "doc": o["doc"], "handle": o["handle"], "tag": cfg["sheet_tag"].upper(),
+                            "index": 0, "what": "sheet", "old": o["target_raw"], "new": form(t),
+                            "referenced": form(t), "line_no": o["line_no"], "conf": conf,
+                            "reason": why[0], "display_old": f"{o['target_raw'] or '--'} | {o['connector'] or '--'}",
+                            "display_new": f"{form(t)} | {o['connector'] or '--'}"})
+        _iss(issues, "WARNING", o, "referenced drawing worked out from the trace - in the plan for your approval"
+             if conf != "Low" else "referenced drawing is a best guess - check it", form(t), o["target_raw"] or "blank",
+             "Check it in the preview; Keep or Undo." if conf != "Low" else "Several drawings fit; this one scored best. Check it.")
+        o["target"] = t
+        pa = {"a": s, "x": o, "b": t, "y": y} if s < t else {"a": t, "x": y, "b": s, "y": o}
+        pa.update(conf=conf, why=why + ["only unmatched partner" if conf != "Low" else "best guess among several drawings"], num=None)
+        pairs.append(pa)
+        issues[:] = [i for i in issues if not (i["handle"] == y["handle"] and i["issue"].startswith("one-sided connector"))]
+        for q, r in ((o, y), (y, o)):
+            q["status"], q["conf"], q["partner"] = "Matched", conf, r["handle"]
     for s in names:
         for o in sheets[s]["opcs"]:
             if o["target"] in sheets and o["target"] != s: continue
             want = "IN" if o["io"] == "OUT" else "OUT"
             cands = sorted({t for (back, t, io), l in loose.items() if back == s and io == want and l})
+            if len(cands) > 1 and o["io"] != "?" and apply_dwg:
+                # several drawings have an unmatched line back to this one: take the best-scoring partner
+                # (line number, description, equipment, pipe layer); a guess is planned but stays red
+                best = None
+                for t in cands:
+                    for y in loose[(s, t, want)]:
+                        ev = _evidence(o, y)
+                        if ev is not None and (best is None or ev[0] > best[0]): best = (ev[0], ev[1], t, y)
+                if best:
+                    sc, ev_why, t, y = best
+                    loose[(s, t, want)].remove(y)
+                    _plan_ref(o, s, t, y, "Medium" if sc >= 3 else "Low",
+                              [f"drawing no. chosen among {', '.join(cands)}: " + "; ".join(ev_why)])
+                    continue
             if len(cands) == 1 and o["io"] != "?":
                 t = cands[0]
                 if not apply_dwg:
@@ -1883,6 +1948,7 @@ def _analyse(sheets, off, dup, cfg, ledger):
                     pa = {"a": s, "x": o2, "b": t, "y": y} if s < t else {"a": t, "x": y, "b": s, "y": o2}
                     pa.update(conf="High", why=why + ["only unmatched partner"], num=None)
                     pairs.append(pa)
+                    issues[:] = [i for i in issues if not (i["handle"] == y["handle"] and i["issue"].startswith("one-sided connector"))]
                     for q, r in ((o2, y), (y, o2)):
                         q["status"], q["conf"], q["partner"] = "Matched", "High", r["handle"]
                 else:
