@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.bak
+*.bak-*
+*.py.bak
+autocad_mcp_log.txt
+autocad_mcp_status.txt
+autocad_mcp_allow.txt
+_mcp_reports/
+opc_config.json
