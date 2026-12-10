@@ -2406,6 +2406,13 @@ def _opc_status_ops(d, sheets, off, issues, cfg):
     return ops
 
 
+def _existing_suggestions(sheets, issues):
+    """Issues on OPCs that ALREADY carried a connector number when scanned. Their numbers are kept as they are;
+    these lines are advice only (never written to the drawing)."""
+    have = {o["handle"] for S in sheets.values() for o in S.get("opcs", []) if _num_ok(o.get("connector", ""))}
+    return [i for i in issues if i.get("severity") in ("ERROR", "WARNING") and i.get("handle") in have]
+
+
 def _opc_status_text(sheets, pairs, issues, mine, flow, diff):
     bad = {str(i.get("handle")) for i in issues
            if i.get("severity") in ("ERROR", "WARNING") and i.get("handle")}
@@ -2429,6 +2436,12 @@ def _opc_status_text(sheets, pairs, issues, mine, flow, diff):
         rows += [f"  {q['sheet']} {q['handle']}: {q['display_old']} -> {q['display_new']}" for q in mine[:20]]
         if len(mine) > 20:
             rows.append(f"  ... {len(mine) - 20} more in the plan")
+    sug = _existing_suggestions(sheets, issues)
+    if sug:
+        rows += ["", f"Existing numbers - review suggestions, NOT changed ({len(sug)}):"]
+        rows += [f"  {_opc_issue_label(i)}  ->  {i.get('action', '')}" for i in sug[:40]]
+        if len(sug) > 40:
+            rows.append(f"  ... {len(sug) - 40} more; see the Excel report")
     active = [i for i in issues if i.get("severity") in ("ERROR", "WARNING")]
     if active:
         rows += ["", f"Potential OPCs needing attention ({len(active)}):"]
@@ -2664,12 +2677,15 @@ def _opc_connect_impl(current_only=True):
              "Next: Keep the plan, review and edit the red ones in AutoCAD, then run opc_connect again.", ""]
     _show_opc_status("AutoCAD-MCP - OPC status",
                      "\n".join(head) + _opc_status_text(sheets, pairs, issues, mine, flow, diff))
+    sug = _existing_suggestions(sheets, issues)
     _opc_popup("\n".join(head[:2]) + f"\n\nPlanned changes: {len(mine)} numbers / drawing references"
-               f"\n\nNext: click Keep on the preview, review and edit the red OPCs, then run the pass again.")
+               + (f"\nExisting numbers kept: {len(sug)} review suggestion(s) listed in the status window (not changed)" if sug else "")
+               + "\n\nNext: click Keep on the preview, review and edit the red OPCs, then run the pass again.")
     OPC_LAST.clear()
     rep = _make_plan(d, cfg, sheets, off, pairs, issues, mine, "OPC whole-set status",
                      {"summary": {"run": run["run"], "total": len(allo), "ok_green": n_ok, "flagged_red": n_flag,
                                   "previous_run": prev},
+                      "existing_number_suggestions": [f"{_opc_issue_label(i)} -> {i.get('action', '')}" for i in sug[:60]],
                       "next": "preview_and_approve(plan_id) once; review and edit the red OPCs in AutoCAD; rerun opc_connect",
                       "status_view": "modeless OPC status window is open",
                       "new_issue_count": diff["new_issue_count"],
