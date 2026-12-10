@@ -2406,6 +2406,68 @@ def _opc_status_ops(d, sheets, off, issues, cfg):
     return ops
 
 
+def _chat_summary(sheets, issues, mine, run, prev, diff, sug, n_ok, n_flag, bad, flow):
+    """Plain-language summary of one opc_connect pass: what to tell the user in chat."""
+    allo = sum(len(S.get("opcs", [])) for S in sheets.values())
+    L = [f"OPC PASS - RUN {run['run']}", "",
+         f"{allo} OPCs checked: {n_ok} OK (green), {n_flag} flagged (red).",
+         "Green = confirmed pair on both ends, no issue. Red = doubtful: provisional number, best-guess drawing, "
+         "one-sided, ambiguous, or an issue on it."]
+    if prev:
+        L.append(f"Previous run {prev['run']}: {prev['ok']} OK / {prev['flagged']} flagged -> now {n_ok} / {n_flag} "
+                 f"({n_flag - prev['flagged']:+d} flagged). Issues resolved {diff['resolved_issue_count']}, new {diff['new_issue_count']}.")
+    nconn = sum(1 for q in mine if q["what"] == "connector")
+    sh_ok = [q for q in mine if q["what"] == "sheet" and q["conf"] in ("High", "Medium")]
+    sh_guess = [q for q in mine if q["what"] == "sheet" and q["conf"] == "Low"]
+    prov = sum(1 for q in mine if q["what"] == "connector" and "provisional" in q.get("reason", ""))
+    L += ["", "WHAT THE PLAN WRITES (only after you click Keep):",
+          f"- {nconn} connector numbers ({prov} of them provisional, for OPCs with no confirmed partner).",
+          f"- {len(sh_ok)} drawing numbers worked out from the trace, {len(sh_guess)} best guesses (red until you confirm)."]
+    for q in sh_guess[:12]:
+        L.append(f"    guess: {q['sheet']} {q['handle']} -> {q['new']}  ({q['reason'][:70]})")
+    blank = [o for S in sheets.values() for o in S.get("opcs", []) if not (o.get("target_raw") or "").strip() and not o.get("target_new")]
+    if blank:
+        by = {}
+        for o in blank: by.setdefault(o["sheet"], []).append(o["handle"])
+        L.append(f"- {len(blank)} OPCs still have NO drawing number (no other sheet points back to them): "
+                 + "; ".join(f"{k}: {', '.join(v[:6])}{'...' if len(v) > 6 else ''}" for k, v in sorted(by.items())))
+    cats = [("referenced drawing number missing", "left half (drawing number) blank"),
+            ("one-sided connector", "one-sided: no matching OPC on the other drawing"),
+            ("ambiguous match", "ambiguous: several equally likely partners"),
+            ("best guess", "drawing number is a best guess"),
+            ("both ends say", "arrow direction: both ends say IN (or OUT)"),
+            ("connector numbers differ", "existing numbers differ at the two ends"),
+            ("used", "same connector number used more than once"),
+            ("line numbers differ", "line numbers differ between the two ends"),
+            ("references its own drawing", "OPC points to its own drawing"),
+            ("looks wrong", "drawing number looks wrong (suggested: change it)"),
+            ("not among the scanned", "references a drawing that is not in this file")]
+    cnt = {}
+    for i in issues:
+        if i.get("severity") not in ("ERROR", "WARNING"): continue
+        for key, label in cats:
+            if key in i.get("issue", ""):
+                cnt.setdefault(label, set()).add(i.get("handle") or i.get("issue")); break
+    if cnt:
+        L += ["", "WHY OPCs ARE FLAGGED (OPCs per reason):"]
+        L += [f"- {len(v)}  {k}" for k, v in sorted(cnt.items(), key=lambda kv: -len(kv[1]))]
+    L += ["", "PER SHEET (OPCs / OK / flagged):"]
+    for name, S in sorted(sheets.items()):
+        ops = S.get("opcs", [])
+        if not ops: continue
+        g = sum(_opc_status_color(o, bad) == OPC_STATUS_GREEN for o in ops)
+        L.append(f"- {name}: {len(ops)} / {g} / {len(ops) - g}")
+    if sug:
+        L += ["", f"EXISTING NUMBERS KEPT - {len(sug)} review suggestion(s), nothing changed:"]
+        L += [f"- {_opc_issue_label(i)} -> {i.get('action', '')}" for i in sug[:15]]
+        if len(sug) > 15: L.append(f"- ... {len(sug) - 15} more in the status window / Excel report")
+    if flow:
+        L += ["", "SHEET FLOW (suggestion only): " + "; ".join(f"{f['series']}: {' -> '.join(f['suggested'])}" for f in flow)]
+    L += ["", "NEXT: click Keep on the preview, review and edit the red OPCs in AutoCAD, then run the pass again "
+              "- it will report how many were resolved."]
+    return "\n".join(L)
+
+
 def _existing_suggestions(sheets, issues):
     """Issues on OPCs that ALREADY carried a connector number when scanned. Their numbers are kept as they are;
     these lines are advice only (never written to the drawing)."""
@@ -2635,7 +2697,8 @@ def opc_connect(current_only: bool = True) -> str:
     the user then reviews and edits the red OPCs in AutoCAD and runs opc_connect again - each run is one iteration.
     The scan runs in the background (large drawings take over 3 minutes). If it is not
     done within about 2 minutes this returns {"status": "running"}; call
-    opc_connect_result() to collect the plan."""
+    opc_connect_result() to collect the plan. ALWAYS show the user the returned chat_summary text in chat
+    (it is written to be self-explanatory), then preview_and_approve(plan_id) right away (plans expire in 5 minutes)."""
     return _opc_job_start(_opc_connect_impl, current_only)
 
 
@@ -2691,7 +2754,12 @@ def _opc_connect_impl(current_only=True):
                       "new_issue_count": diff["new_issue_count"],
                       "resolved_issue_count": diff["resolved_issue_count"]},
                      color_ops=color_ops)
-    return json.dumps(rep, indent=1)
+    # lean result: the full issue list stays in the Excel report; the chat summary is what to show the user
+    lean = {"chat_summary": _chat_summary(sheets, issues, mine, run, prev, diff, sug, n_ok, n_flag, bad, flow)}
+    for k in ("summary", "result", "confidence", "errors", "warnings", "information", "connections_matched",
+              "change_log_saved", "existing_number_suggestions", "next", "plan"):
+        if k in rep: lean[k] = rep[k]
+    return json.dumps(lean, indent=1)
 
 
 def _suggest(p):
